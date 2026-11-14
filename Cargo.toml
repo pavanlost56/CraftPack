@@ -1,0 +1,29 @@
+[package]
+name = "craftpack"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+bzip2 = "0.6.1"
+eframe = "0.37.0"
+egui = "0.37.0"
+flate2 = "1.1.11"
+lzma-rust2 = "0.16.5"
+rayon = "1.12.0"
+rfd = "0.17.2"
+serde = { version = "1.0.229", features = ["derive"] }
+tar = "0.4.46"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+zip = { version = "8.6.0", default-features = false, features = [
+    "deflate",
+    "deflate64",
+    "bzip2",
+    "zstd",
+    "lzma",
+    "xz",
+    "ppmd",
+] }
+zstd = "0.14.4"

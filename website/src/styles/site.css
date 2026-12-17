@@ -1,0 +1,356 @@
+@import "tailwindcss" source("../");
+@import "tw-animate-css";
+@import "./tokens.css";
+@import "./product.css";
+@import "./scene.css";
+@import "./system.css";
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 3px;
+}
+a,
+button {
+  transition:
+    background-color 0.16s,
+    color 0.16s,
+    border-color 0.16s;
+}
+.skip {
+  position: fixed;
+  top: -100px;
+  background: var(--foreground);
+  color: var(--background);
+  padding: 12px;
+  z-index: 100;
+}
+.skip:focus {
+  top: 14px;
+  left: 14px;
+}
+.wrap {
+  width: min(88%, 1480px);
+  margin: auto;
+}
+.bar {
+  position: sticky;
+  top: 0;
+  padding: 0 max(6%, (100% - 1480px)/2);
+  height: 82px;
+  background: var(--background);
+  border-bottom: 1px solid var(--border);
+  z-index: 30;
+}
+.brand {
+  font-size: 23px;
+  font-weight: 650;
+  letter-spacing: -0.06em;
+  gap: 10px;
+}
+.brand img {
+  width: 36px;
+}
+.bar [data-slot="navigation-menu-list"] {
+  gap: clamp(6px, 1.35vw, 26px);
+}
+.bar [data-slot="navigation-menu-link"] {
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  padding: 12px 14px;
+}
+.bar [data-slot="navigation-menu-link"]:is(:hover, [data-active]) {
+  background: var(--muted);
+  color: var(--foreground);
+}
+.icon,
+.smallButton {
+  height: 44px;
+  border-radius: 9px;
+}
+.icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+}
+.icon svg {
+  width: 19px;
+  height: 19px;
+}
+.smallButton {
+  padding-inline: 18px;
+  font-size: 15px;
+}
+.mobile {
+  display: none;
+}
+.sheetLinks a {
+  padding: 16px 0;
+  border-bottom: 1px solid var(--border);
+  font-weight: 500;
+}
+p {
+  font-size: clamp(16px, 1.25vw, 17px);
+  line-height: 1.58;
+  letter-spacing: -0.012em;
+  color: var(--muted-foreground);
+}
+h1,
+h2 {
+  font-weight: 580;
+  letter-spacing: -0.058em;
+  line-height: 1.02;
+  text-wrap: balance;
+}
+h1 {
+  font-size: clamp(68px, 7.45vw, 126px);
+  line-height: 0.99;
+  margin: 26px 0;
+}
+h1 span {
+  display: block;
+}
+h1 b {
+  font-weight: inherit;
+}
+h2 {
+  font-size: clamp(43px, 4.75vw, 82px);
+}
+.stage {
+  display: grid;
+  grid-template-columns: 49% 51%;
+  align-items: center;
+  min-height: min(70svh, 800px);
+  padding: clamp(18px, 2vw, 36px) 0;
+}
+.intro p {
+  max-width: 25em;
+  font-size: clamp(17px, 1.36vw, 20px);
+}
+.actions {
+  margin-top: 34px;
+}
+.actions .btn {
+  font-size: 16px;
+  height: 52px;
+  padding: 0 22px;
+  gap: 10px;
+  border-radius: 10px;
+}
+.glass:not(.bar) {
+  background: var(--card);
+  border: 1px solid var(--border);
+}
+.glass:not(.bar):hover {
+  background: var(--muted);
+}
+.btn.primary:hover,
+.smallButton:hover {
+  background: color-mix(in srgb, var(--foreground) 85%, var(--background));
+}
+.version,
+.eyebrow,
+.rail,
+code,
+.note,
+.shell,
+.sceneLabel,
+.controls [role="status"] {
+  font-family: Mono, monospace;
+}
+.version,
+.eyebrow,
+.rail {
+  font-size: 13px;
+  letter-spacing: 0.065em;
+  text-transform: uppercase;
+  color: var(--muted-foreground);
+}
+.version,
+.rail a,
+.eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  width: fit-content;
+}
+.version i,
+.shell i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--foreground);
+}
+.version span {
+  height: 12px;
+  border-left: 1px solid var(--ring);
+}
+.rail {
+  gap: 25px;
+  padding: 24px 0;
+}
+.rail div {
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+.rail svg {
+  width: 16px;
+}
+.rail a:hover,
+.version:hover {
+  color: var(--foreground);
+}
+@media (max-width: 1100px) {
+  .bar {
+    padding-inline: 3%;
+  }
+  .wrap {
+    width: 92%;
+  }
+  .bar [data-slot="navigation-menu-link"] {
+    padding: 8px;
+  }
+  .actions .btn {
+    font-size: 14px;
+    padding-inline: 16px;
+  }
+}
+@media (max-width: 950px) {
+  .bar .desktop {
+    display: none;
+  }
+  .mobile {
+    display: grid;
+  }
+  .bar {
+    height: 68px;
+  }
+  .stage {
+    min-height: auto;
+    padding: 60px 0;
+  }
+  h1 {
+    font-size: 8vw;
+  }
+  .actions {
+    gap: 8px;
+  }
+  .actions .btn {
+    padding-inline: 12px;
+  }
+}
+@media (max-width: 740px) {
+  .wrap {
+    width: 90%;
+  }
+  .stage {
+    display: flex;
+    flex-direction: column;
+    padding: 48px 0 0;
+    text-align: center;
+  }
+  .version,
+  .intro p {
+    margin-inline: auto;
+  }
+  .version,
+  .rail,
+  .eyebrow {
+    font-size: 12px;
+  }
+  h1 {
+    font-size: clamp(52px, 16.4vw, 88px);
+    margin: 22px 0;
+  }
+  .intro p {
+    font-size: 16px;
+    max-width: 22em;
+  }
+  .actions {
+    justify-content: center;
+    margin-top: 24px;
+  }
+  .actions .btn {
+    height: 46px;
+    gap: 6px;
+    font-size: 14px;
+  }
+  .rail {
+    gap: 10px;
+  }
+  .brand {
+    font-size: 19px;
+    gap: 6px;
+  }
+  .brand img {
+    width: 30px;
+  }
+  .bar .gap-3 {
+    gap: 4px;
+  }
+  .bar .smallButton {
+    font-size: 12px;
+    height: 36px;
+    padding-inline: 10px;
+  }
+  .smallButton svg {
+    display: none;
+  }
+  .rail a {
+    gap: 5px;
+  }
+  .rail span {
+    font-size: 10px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::after,
+  *::before {
+    transition-duration: 0s !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+.bar {
+  contain: paint;
+  transform: translateZ(0);
+}
+.bar [data-slot="navigation-menu-link"] {
+  transition: none;
+}
+.bar [data-slot="navigation-menu-link"]::before {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  height: 1px;
+  width: 100%;
+  left: 0;
+  background: var(--foreground);
+  transform: scaleX(0);
+}
+.bar [data-slot="navigation-menu-link"][data-active]::before {
+  transform: scaleX(0.7);
+}
+
+@media (min-width: 951px) and (max-width: 1160px) {
+  .bar [data-slot="navigation-menu-link"] {
+    font-size: 15px;
+    padding: 12px 8px;
+  }
+  .bar [data-slot="navigation-menu-list"] {
+    gap: 2px;
+  }
+  .bar {
+    padding-inline: 3%;
+  }
+}
+@media (max-width: 420px) {
+  .bar .icon {
+    width: 38px;
+  }
+  .bar .smallButton {
+    padding-inline: 9px;
+  }
+}
+

@@ -1,0 +1,93 @@
+@font-face {
+  font-family: Geist;
+  src: url(./Geist-Variable.woff2) format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: Mono;
+  src: url(./GeistMono-Variable.woff2) format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@custom-variant dark (&:where([data-theme=dark],[data-theme=dark] *));
+@theme inline {
+  --font-sans: Geist, Arial, sans-serif;
+  --font-display: Geist, sans-serif;
+  --font-mono: Mono, monospace;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--muted);
+  --color-secondary-foreground: var(--foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--foreground);
+
+  --color-destructive: #ea5454;
+  --radius-md: 0.55rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+}
+
+:root {
+  --background: #000;
+  --subtle: #0a0a0a;
+  --foreground: #fafafa;
+  --card: #141414;
+  --popover: #141414;
+  --muted: #1a1a1a;
+  --border: #262626;
+  --input: #262626;
+  --muted-foreground: #a3a3a3;
+  --primary: #fafafa;
+  --primary-foreground: #000;
+  --accent: #262626;
+  --ring: #a3a3a3;
+  --section-gap: clamp(56px, 6vw, 94px);
+  --radius: 0.6rem;
+  color-scheme: dark;
+  scroll-padding-top: 86px;
+  font:
+    16px Geist,
+    Arial,
+    sans-serif;
+  color: var(--foreground);
+  background: var(--background);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --background: white;
+  --subtle: #fafafa;
+  --foreground: #09090b;
+  --card: #fff;
+  --popover: #fff;
+  --muted: #f4f4f5;
+  --border: #dedede;
+  --input: #ccc;
+  --muted-foreground: #555;
+  --primary: #09090b;
+  --primary-foreground: #fafafa;
+  --accent: #e4e4e7;
+  --ring: #525252;
+}
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+  button:not(:disabled),
+  [role="option"],
+  [role="menuitemradio"],
+  [cmdk-item] {
+    cursor: pointer;
+  }
+}

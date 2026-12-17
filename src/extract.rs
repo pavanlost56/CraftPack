@@ -24,6 +24,8 @@ pub struct ExtractionLimits {
     pub max_file_bytes: u64,
     /// Maximum total uncompressed size of all selected files.
     pub max_total_bytes: u64,
+    /// Whether to overwrite existing regular files at the destination.
+    pub overwrite_existing: bool,
 }
 
 impl Default for ExtractionLimits {
@@ -32,6 +34,7 @@ impl Default for ExtractionLimits {
             max_entries: 100_000,
             max_file_bytes: 4 * 1024 * 1024 * 1024,
             max_total_bytes: 16 * 1024 * 1024 * 1024,
+            overwrite_existing: false,
         }
     }
 }
@@ -133,6 +136,7 @@ pub fn spawn_extraction(
     destination: PathBuf,
     selection: ExtractionSelection,
     limits: ExtractionLimits,
+    password: crate::archive::ArchivePassword,
 ) -> ExtractionHandle {
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
@@ -144,8 +148,9 @@ pub fn spawn_extraction(
             let _ = event_sender.send(event);
         };
 
-        match extract_archive(
+        match extract_with_password(
             &archive_path,
+            &password,
             &destination,
             &selection,
             &limits,
@@ -165,8 +170,29 @@ pub fn spawn_extraction(
 }
 
 /// Extracts an archive synchronously. The caller is responsible for running this off the UI thread.
+#[cfg(test)]
 pub fn extract_archive(
     archive_path: &Path,
+    destination: &Path,
+    selection: &ExtractionSelection,
+    limits: &ExtractionLimits,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(ExtractionEvent),
+) -> Result<ExtractionSummary, ExtractionError> {
+    extract_with_password(
+        archive_path,
+        "",
+        destination,
+        selection,
+        limits,
+        cancel,
+        emit,
+    )
+}
+
+pub fn extract_with_password(
+    archive_path: &Path,
+    password: &str,
     destination: &Path,
     selection: &ExtractionSelection,
     limits: &ExtractionLimits,
@@ -177,9 +203,24 @@ pub fn extract_archive(
         .map_err(|error| ExtractionError::Archive(error.to_string()))?;
 
     match format {
-        ArchiveFormat::Zip => {
-            extract_zip_archive(archive_path, destination, selection, limits, cancel, emit)
-        }
+        ArchiveFormat::SevenZ => extract_7z_archive(
+            archive_path,
+            password,
+            destination,
+            selection,
+            limits,
+            cancel,
+            emit,
+        ),
+        ArchiveFormat::Zip => extract_zip_archive(
+            archive_path,
+            password,
+            destination,
+            selection,
+            limits,
+            cancel,
+            emit,
+        ),
         format => extract_tar_archive(
             archive_path,
             destination,
@@ -192,8 +233,367 @@ pub fn extract_archive(
     }
 }
 
+fn extract_7z_archive(
+    archive_path: &Path,
+    password: &str,
+    destination: &Path,
+    selection: &ExtractionSelection,
+    limits: &ExtractionLimits,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(ExtractionEvent),
+) -> Result<ExtractionSummary, ExtractionError> {
+    if selection.is_empty() {
+        return Err(ExtractionError::NoEntriesSelected);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(ExtractionSummary {
+            cancelled: true,
+            ..Default::default()
+        });
+    }
+
+    let root = prepare_destination(destination)?;
+    let pass = if password.is_empty() {
+        sevenz_rust2::Password::empty()
+    } else {
+        sevenz_rust2::Password::new(password)
+    };
+    let mut reader = match sevenz_rust2::ArchiveReader::open(archive_path, pass) {
+        Ok(reader) => reader,
+        Err(sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_)) => {
+            return Err(ExtractionError::Archive(
+                "A valid password is required to decrypt this 7z archive.".to_owned(),
+            ));
+        }
+        Err(err) => {
+            return Err(ExtractionError::Archive(format!(
+                "Could not open 7z archive {}: {err}",
+                archive_path.display()
+            )));
+        }
+    };
+
+    let matcher = match selection {
+        ExtractionSelection::All => SelectionMatcher::All,
+        ExtractionSelection::Selected(names) => {
+            let mut directory_prefixes = Vec::new();
+            let mut seen_prefixes = HashSet::new();
+            for file in &reader.archive().files {
+                let mut name = file.name().replace('\\', "/");
+                if file.is_directory() && !name.ends_with('/') {
+                    name.push('/');
+                }
+                if names.contains(&name)
+                    && file.is_directory()
+                    && let Some(prefix) = normalized_match_name(&name)
+                    && seen_prefixes.insert(prefix.clone())
+                {
+                    directory_prefixes.push(prefix);
+                }
+            }
+            for name in names {
+                if name.ends_with('/')
+                    && let Some(prefix) = normalized_match_name(name)
+                    && seen_prefixes.insert(prefix.clone())
+                {
+                    directory_prefixes.push(prefix);
+                }
+            }
+            SelectionMatcher::Selected {
+                exact: names.clone(),
+                directory_prefixes,
+            }
+        }
+    };
+
+    let mut total_files = 0_usize;
+    let mut total_bytes = 0_u64;
+    let mut entry_count = 0_usize;
+    let mut matched_selection = 0_usize;
+    let mut seen_paths = HashSet::new();
+    let mut skipped_entries = 0_usize;
+    let mut warnings = Vec::new();
+
+    for file in &reader.archive().files {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(ExtractionSummary {
+                cancelled: true,
+                ..Default::default()
+            });
+        }
+        let mut name = file.name().replace('\\', "/");
+        if name.is_empty() {
+            continue;
+        }
+        if file.is_directory() && !name.ends_with('/') {
+            name.push('/');
+        }
+        if !matcher.matches(&name) {
+            continue;
+        }
+        matched_selection += 1;
+        let relative_path = safe_relative_path(&name)?;
+        if !seen_paths.insert(relative_path) {
+            skipped_entries += 1;
+            if !file.is_directory() {
+                push_warning(
+                    &mut warnings,
+                    format!("Skipped duplicate archive path: {name}"),
+                );
+            }
+            continue;
+        }
+        entry_count += 1;
+        if entry_count > limits.max_entries {
+            return Err(ExtractionError::LimitExceeded(format!(
+                "Archive contains more than {} entries",
+                limits.max_entries
+            )));
+        }
+        if !file.is_directory() {
+            if file.size() > limits.max_file_bytes {
+                return Err(ExtractionError::LimitExceeded(format!(
+                    "Entry {name} is {} bytes, exceeding the {} byte per-file limit",
+                    file.size(),
+                    limits.max_file_bytes
+                )));
+            }
+            total_bytes = total_bytes.checked_add(file.size()).ok_or_else(|| {
+                ExtractionError::LimitExceeded("Total size overflowed".to_owned())
+            })?;
+            if total_bytes > limits.max_total_bytes {
+                return Err(ExtractionError::LimitExceeded(format!(
+                    "Selected entries exceed the {} byte total extraction limit",
+                    limits.max_total_bytes
+                )));
+            }
+            total_files += 1;
+        }
+    }
+
+    if matches!(matcher, SelectionMatcher::Selected { .. }) && matched_selection == 0 {
+        return Err(ExtractionError::NoEntriesSelected);
+    }
+
+    emit(ExtractionEvent::Started {
+        total_files,
+        total_bytes,
+    });
+
+    let mut summary = ExtractionSummary {
+        skipped_entries,
+        warnings,
+        ..Default::default()
+    };
+    let mut seen_extract_paths = HashSet::new();
+    let mut bytes_written = 0_u64;
+    let mut processed_files = 0_usize;
+    let mut extracted_files = 0_usize;
+    let mut aborted: Option<ExtractionError> = None;
+
+    let iter_result = reader.for_each_entries(|entry, data_reader| {
+        if cancel.load(Ordering::Relaxed) {
+            summary.cancelled = true;
+            return Ok(false);
+        }
+
+        let mut name = entry.name().replace('\\', "/");
+        if name.is_empty() {
+            return Ok(true);
+        }
+        if entry.is_directory() && !name.ends_with('/') {
+            name.push('/');
+        }
+        if !matcher.matches(&name) {
+            return Ok(true);
+        }
+
+        let relative_path = match safe_relative_path(&name) {
+            Ok(path) => path,
+            Err(err) => {
+                aborted = Some(err);
+                return Ok(false);
+            }
+        };
+        if !seen_extract_paths.insert(relative_path.clone()) {
+            return Ok(true);
+        }
+
+        if entry.is_directory() {
+            match ensure_directory(&root, &relative_path) {
+                Ok(created) => summary.directories_created += created,
+                Err(err) => {
+                    aborted = Some(err);
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+
+        if let Some(parent) = relative_path.parent() {
+            match ensure_directory(&root, parent) {
+                Ok(created) => summary.directories_created += created,
+                Err(err) => {
+                    aborted = Some(err);
+                    return Ok(false);
+                }
+            }
+        }
+
+        emit(ExtractionEvent::Progress(ExtractionProgress {
+            current_file: name.clone(),
+            processed_files,
+            extracted_files,
+            total_files,
+            bytes_written,
+            total_bytes,
+        }));
+
+        let final_path = root.join(&relative_path);
+        if !final_path.starts_with(&root) {
+            aborted = Some(ExtractionError::UnsafePath(name));
+            return Ok(false);
+        }
+
+        match fs::symlink_metadata(&final_path) {
+            Ok(meta) if !limits.overwrite_existing || !meta.is_file() => {
+                summary.skipped_entries += 1;
+                push_warning(
+                    &mut summary.warnings,
+                    format!("Skipped existing path: {}", relative_path.display()),
+                );
+                processed_files += 1;
+                return Ok(true);
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                aborted = Some(io_error("inspect destination", &final_path, err));
+                return Ok(false);
+            }
+        }
+
+        let Some(parent) = final_path.parent() else {
+            aborted = Some(ExtractionError::UnsafePath(name));
+            return Ok(false);
+        };
+        let (temp_path, mut temp_file) = match create_temp_file(parent) {
+            Ok(pair) => pair,
+            Err(err) => {
+                aborted = Some(err);
+                return Ok(false);
+            }
+        };
+        let mut temp_guard = TempFileGuard::new(temp_path.clone());
+
+        let remaining_total = limits.max_total_bytes.saturating_sub(bytes_written);
+        let max_bytes = limits.max_file_bytes.min(remaining_total);
+        let mut last_emit = Instant::now();
+        let mut on_progress = |bytes_so_far: u64| {
+            if last_emit.elapsed() >= PROGRESS_INTERVAL {
+                emit(ExtractionEvent::Progress(ExtractionProgress {
+                    current_file: name.clone(),
+                    processed_files,
+                    extracted_files,
+                    total_files,
+                    bytes_written: bytes_written.saturating_add(bytes_so_far),
+                    total_bytes,
+                }));
+                last_emit = Instant::now();
+            }
+        };
+
+        let copied = match copy_limited(
+            data_reader,
+            &mut temp_file,
+            max_bytes,
+            cancel,
+            archive_path,
+            &temp_path,
+            &mut on_progress,
+        ) {
+            Ok(bytes) => bytes,
+            Err(ExtractionError::Cancelled) => {
+                summary.cancelled = true;
+                return Ok(false);
+            }
+            Err(err) => {
+                aborted = Some(err);
+                return Ok(false);
+            }
+        };
+
+        if let Err(err) = temp_file.sync_all() {
+            aborted = Some(io_error("flush temporary file", &temp_path, err));
+            return Ok(false);
+        }
+        drop(temp_file);
+
+        match commit_temp_file_with_policy(
+            &temp_path,
+            &final_path,
+            cancel,
+            limits.overwrite_existing,
+        ) {
+            Ok(()) => {
+                temp_guard.disarm();
+                bytes_written = bytes_written.saturating_add(copied);
+                extracted_files += 1;
+            }
+            Err(ExtractionError::DestinationExists(_)) => {
+                summary.skipped_entries += 1;
+                push_warning(
+                    &mut summary.warnings,
+                    format!("Skipped existing path: {}", relative_path.display()),
+                );
+            }
+            Err(ExtractionError::Cancelled) => {
+                summary.cancelled = true;
+                return Ok(false);
+            }
+            Err(err) => {
+                aborted = Some(err);
+                return Ok(false);
+            }
+        }
+
+        processed_files += 1;
+        emit(ExtractionEvent::Progress(ExtractionProgress {
+            current_file: name,
+            processed_files,
+            extracted_files,
+            total_files,
+            bytes_written,
+            total_bytes,
+        }));
+        Ok(true)
+    });
+
+    if let Some(err) = aborted {
+        return Err(err);
+    }
+    match iter_result {
+        Ok(_) => {}
+        Err(sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_)) => {
+            return Err(ExtractionError::Archive(
+                "Incorrect password for 7z archive.".to_owned(),
+            ));
+        }
+        Err(err) => {
+            return Err(ExtractionError::Archive(format!(
+                "Could not extract 7z archive: {err}"
+            )));
+        }
+    }
+
+    summary.files_extracted = extracted_files;
+    summary.bytes_written = bytes_written;
+    Ok(summary)
+}
+
 fn extract_zip_archive(
     archive_path: &Path,
+    password: &str,
     destination: &Path,
     selection: &ExtractionSelection,
     limits: &ExtractionLimits,
@@ -224,7 +624,7 @@ fn extract_zip_archive(
         }
         Err(error) => return Err(error),
     };
-    let plan = match plan_entries(&mut archive, &matcher, limits, cancel) {
+    let plan = match plan_entries(&mut archive, &matcher, password, limits, cancel) {
         Ok(plan) => plan,
         Err(ExtractionError::Cancelled) => {
             return Ok(ExtractionSummary {
@@ -295,6 +695,7 @@ fn extract_zip_archive(
                     extract_file(
                         &mut archive,
                         planned,
+                        password,
                         &root,
                         archive_path,
                         limits,
@@ -713,12 +1114,13 @@ fn extract_tar_file<R: Read>(
     }
 
     match fs::symlink_metadata(&final_path) {
-        Ok(_) => {
+        Ok(meta) if !limits.overwrite_existing || !meta.is_file() => {
             return Ok(FileOutcome::Skipped(format!(
                 "Skipped existing path: {}",
                 planned.relative_path.display()
             )));
         }
+        Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(io_error("inspect destination", &final_path, error)),
     }
@@ -747,7 +1149,7 @@ fn extract_tar_file<R: Read>(
         .map_err(|error| io_error("flush temporary file", &temp_path, error))?;
     drop(temp_file);
 
-    match commit_temp_file(&temp_path, &final_path, cancel) {
+    match commit_temp_file_with_policy(&temp_path, &final_path, cancel, limits.overwrite_existing) {
         Ok(()) => {
             temp_guard.disarm();
             Ok(FileOutcome::Extracted(bytes))
@@ -779,6 +1181,7 @@ struct PlannedEntry {
     relative_path: PathBuf,
     display_name: String,
     kind: PlannedKind,
+    encrypted: bool,
 }
 
 #[derive(Debug)]
@@ -855,7 +1258,7 @@ fn build_selection_matcher(
             return Err(ExtractionError::Cancelled);
         }
 
-        let entry = archive.by_index(index)?;
+        let entry = archive.by_index_raw(index)?;
         if !names.contains(entry.name()) || !entry.is_dir() || entry.is_symlink() {
             continue;
         }
@@ -889,6 +1292,7 @@ fn build_selection_matcher(
 fn plan_entries(
     archive: &mut ZipArchive<File>,
     matcher: &SelectionMatcher,
+    password: &str,
     limits: &ExtractionLimits,
     cancel: &AtomicBool,
 ) -> Result<ExtractionPlan, ExtractionError> {
@@ -908,7 +1312,7 @@ fn plan_entries(
         }
 
         let (name, is_symlink, encrypted, is_dir, size) = {
-            let entry = archive.by_index(index)?;
+            let entry = archive.by_index_raw(index)?;
             (
                 entry.name().to_owned(),
                 entry.is_symlink(),
@@ -929,7 +1333,7 @@ fn plan_entries(
             continue;
         }
 
-        if encrypted {
+        if encrypted && password.is_empty() {
             plan.skipped_entries += 1;
             push_warning(
                 &mut plan.warnings,
@@ -963,6 +1367,7 @@ fn plan_entries(
                 relative_path,
                 display_name: name,
                 kind: PlannedKind::Directory,
+                encrypted,
             });
         } else {
             if size > limits.max_file_bytes {
@@ -988,6 +1393,7 @@ fn plan_entries(
                 relative_path,
                 display_name: name,
                 kind: PlannedKind::File,
+                encrypted,
             });
         }
     }
@@ -1155,6 +1561,7 @@ fn ensure_directory(root: &Path, relative_dir: &Path) -> Result<usize, Extractio
 fn extract_file(
     archive: &mut ZipArchive<File>,
     planned: &PlannedEntry,
+    password: &str,
     root: &Path,
     archive_path: &Path,
     limits: &ExtractionLimits,
@@ -1168,12 +1575,13 @@ fn extract_file(
     }
 
     match fs::symlink_metadata(&final_path) {
-        Ok(_) => {
+        Ok(meta) if !limits.overwrite_existing || !meta.is_file() => {
             return Ok(FileOutcome::Skipped(format!(
                 "Skipped existing path: {}",
                 planned.relative_path.display()
             )));
         }
+        Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(io_error("inspect destination", &final_path, error)),
     }
@@ -1186,7 +1594,26 @@ fn extract_file(
 
     let remaining_total = limits.max_total_bytes.saturating_sub(already_written);
     let max_bytes = limits.max_file_bytes.min(remaining_total);
-    let mut entry = archive.by_index(planned.index)?;
+    let mut entry = if planned.encrypted {
+        match archive.by_index_decrypt(planned.index, password.as_bytes()) {
+            Ok(entry) => entry,
+            Err(zip::result::ZipError::InvalidPassword) => {
+                return Err(ExtractionError::Archive(format!(
+                    "Incorrect password for encrypted ZIP entry '{}'.",
+                    planned.display_name
+                )));
+            }
+            Err(zip::result::ZipError::UnsupportedArchive(msg)) => {
+                return Err(ExtractionError::Archive(format!(
+                    "Cannot decrypt '{}': {msg}",
+                    planned.display_name
+                )));
+            }
+            Err(error) => return Err(ExtractionError::Zip(error)),
+        }
+    } else {
+        archive.by_index(planned.index)?
+    };
     let bytes = copy_limited(
         &mut entry,
         &mut temp_file,
@@ -1202,7 +1629,7 @@ fn extract_file(
         .map_err(|error| io_error("flush temporary file", &temp_path, error))?;
     drop(temp_file);
 
-    match commit_temp_file(&temp_path, &final_path, cancel) {
+    match commit_temp_file_with_policy(&temp_path, &final_path, cancel, limits.overwrite_existing) {
         Ok(()) => {
             temp_guard.disarm();
             Ok(FileOutcome::Extracted(bytes))
@@ -1215,7 +1642,7 @@ fn extract_file(
     }
 }
 
-fn copy_limited<R: Read, W: Write>(
+fn copy_limited<R: Read + ?Sized, W: Write>(
     reader: &mut R,
     writer: &mut W,
     max_bytes: u64,
@@ -1280,6 +1707,29 @@ fn create_temp_file(directory: &Path) -> Result<(PathBuf, File), ExtractionError
             "could not allocate a unique temporary file name",
         ),
     })
+}
+
+fn commit_temp_file_with_policy(
+    temp_path: &Path,
+    final_path: &Path,
+    cancel: &AtomicBool,
+    overwrite_existing: bool,
+) -> Result<(), ExtractionError> {
+    if !overwrite_existing {
+        return commit_temp_file(temp_path, final_path, cancel);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ExtractionError::Cancelled);
+    }
+    if let Ok(meta) = fs::symlink_metadata(final_path)
+        && !meta.is_file()
+    {
+        return Err(ExtractionError::DestinationExists(
+            final_path.display().to_string(),
+        ));
+    }
+    fs::rename(temp_path, final_path)
+        .map_err(|error| io_error("overwrite extracted file", final_path, error))
 }
 
 fn commit_temp_file(
@@ -2052,6 +2502,7 @@ mod tests {
             max_entries: 100,
             max_file_bytes: 4,
             max_total_bytes: 100,
+            ..ExtractionLimits::default()
         };
         let result = run_extract(
             &archive,
@@ -2238,7 +2689,7 @@ mod tests {
                     .finish()
                     .unwrap();
             }
-            ArchiveFormat::Zip => unreachable!(),
+            ArchiveFormat::Zip | ArchiveFormat::SevenZ => unreachable!(),
         }
     }
 
@@ -2409,5 +2860,229 @@ mod tests {
         assert_eq!(summary.files_extracted, 0);
         assert_eq!(summary.skipped_entries, 1);
         assert_eq!(fs::read(destination.join("hello.txt")).unwrap(), b"old");
+    }
+
+    fn crc32_test(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffff_u32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn crc32_byte(crc: u32, byte: u8) -> u32 {
+        let mut value = crc ^ u32::from(byte);
+        for _ in 0..8 {
+            value = if value & 1 != 0 {
+                (value >> 1) ^ 0xedb8_8320
+            } else {
+                value >> 1
+            };
+        }
+        value
+    }
+
+    fn write_encrypted_zip_for_test(path: &Path, name: &str, data: &[u8], password: &[u8]) {
+        let crc = crc32_test(data);
+        let mut keys = [0x1234_5678_u32, 0x2345_6789_u32, 0x3456_7890_u32];
+        let update = |keys: &mut [u32; 3], byte: u8| {
+            keys[0] = crc32_byte(keys[0], byte);
+            keys[1] = keys[1]
+                .wrapping_add(keys[0] & 0xff)
+                .wrapping_mul(134_775_813)
+                .wrapping_add(1);
+            keys[2] = crc32_byte(keys[2], (keys[1] >> 24) as u8);
+        };
+        let stream_byte = |keys: &[u32; 3]| -> u8 {
+            let temp = (keys[2] | 2) as u16;
+            ((temp.wrapping_mul(temp ^ 1)) >> 8) as u8
+        };
+        for &byte in password {
+            update(&mut keys, byte);
+        }
+        let mut payload = Vec::with_capacity(12 + data.len());
+        let mut header = [0x5a_u8; 12];
+        header[11] = (crc >> 24) as u8;
+        for byte in header.into_iter().chain(data.iter().copied()) {
+            let key = stream_byte(&keys);
+            update(&mut keys, byte);
+            payload.push(byte ^ key);
+        }
+
+        let name_bytes = name.as_bytes();
+        let size = payload.len() as u32;
+        let uncomp_size = data.len() as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&payload);
+
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+
+        let cd_size = (out.len() as u32) - cd_offset;
+        out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+
+        fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn decrypts_zip_entry_with_correct_password() {
+        let dir = TestDir::new("zip-decrypt-ok");
+        let archive = dir.path.join("secret.zip");
+        let payload = b"decrypted contents";
+        write_encrypted_zip_for_test(&archive, "secret.txt", payload, b"hunter2");
+
+        let listed = crate::archive::list_entries(&archive).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].encrypted);
+
+        let destination = dir.path.join("out");
+        let cancel = AtomicBool::new(false);
+        let summary = extract_with_password(
+            &archive,
+            "hunter2",
+            &destination,
+            &ExtractionSelection::Selected(["secret.txt".to_owned()].into_iter().collect()),
+            &ExtractionLimits::default(),
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(summary.files_extracted, 1);
+        assert_eq!(summary.skipped_entries, 0);
+        assert_eq!(fs::read(destination.join("secret.txt")).unwrap(), payload);
+    }
+
+    #[test]
+    fn skips_encrypted_zip_entry_without_password() {
+        let dir = TestDir::new("zip-decrypt-skip");
+        let archive = dir.path.join("secret.zip");
+        write_encrypted_zip_for_test(&archive, "secret.txt", b"secret", b"hunter2");
+
+        let destination = dir.path.join("out");
+        let summary = run_extract(
+            &archive,
+            &destination,
+            ExtractionSelection::All,
+            ExtractionLimits::default(),
+        )
+        .unwrap();
+
+        assert_eq!(summary.files_extracted, 0);
+        assert_eq!(summary.skipped_entries, 1);
+        assert!(!destination.join("secret.txt").exists());
+    }
+
+    #[test]
+    fn wrong_password_fails_without_writing_output() {
+        let dir = TestDir::new("zip-decrypt-fail");
+        let archive = dir.path.join("secret.zip");
+        write_encrypted_zip_for_test(&archive, "secret.txt", b"secret", b"hunter2");
+
+        let destination = dir.path.join("out");
+        let cancel = AtomicBool::new(false);
+        let result = extract_with_password(
+            &archive,
+            "wrong",
+            &destination,
+            &ExtractionSelection::All,
+            &ExtractionLimits::default(),
+            &cancel,
+            &mut |_| {},
+        );
+
+        assert!(result.is_err());
+        assert!(!destination.join("secret.txt").exists());
+    }
+
+    #[test]
+    fn zip_overwrite_replaces_regular_files_only() {
+        let dir = TestDir::new("zip-overwrite");
+        let archive = dir.path.join("archive.zip");
+        write_zip(&archive, &[("hello.txt", b"new"), ("folder", b"skip")]);
+        let destination = dir.path.join("out");
+        fs::create_dir_all(destination.join("folder")).unwrap();
+        fs::write(destination.join("hello.txt"), b"old").unwrap();
+        let limits = ExtractionLimits {
+            overwrite_existing: true,
+            ..ExtractionLimits::default()
+        };
+        let summary =
+            run_extract(&archive, &destination, ExtractionSelection::All, limits).unwrap();
+        assert_eq!(summary.files_extracted, 1);
+        assert!(destination.join("folder").is_dir());
+        assert_eq!(fs::read(destination.join("hello.txt")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn overwrites_existing_files_when_enabled() {
+        let dir = TestDir::new("overwrite-existing");
+        let archive = dir.path.join("archive.tar");
+        write_tar_archive(
+            &archive,
+            ArchiveFormat::Tar,
+            &[("hello.txt", b"new contents")],
+        );
+
+        let destination = dir.path.join("out");
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(destination.join("hello.txt"), b"old contents").unwrap();
+
+        let limits = ExtractionLimits {
+            overwrite_existing: true,
+            ..ExtractionLimits::default()
+        };
+        let summary =
+            run_extract(&archive, &destination, ExtractionSelection::All, limits).unwrap();
+
+        assert_eq!(summary.files_extracted, 1);
+        assert_eq!(summary.skipped_entries, 0);
+        assert_eq!(
+            fs::read(destination.join("hello.txt")).unwrap(),
+            b"new contents"
+        );
     }
 }

@@ -14,11 +14,17 @@ const COPY_BUFFER_SIZE: usize = 64 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_WARNINGS: usize = 200;
 
+#[derive(Default)]
+pub struct CreateOptions {
+    pub password: crate::archive::ArchivePassword,
+}
+
 /// Container written by the compression feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CreateFormat {
     #[default]
     Zip,
+    SevenZ,
     Tar,
     TarGz,
     TarBz2,
@@ -27,8 +33,9 @@ pub enum CreateFormat {
 }
 
 impl CreateFormat {
-    pub const ALL: [CreateFormat; 6] = [
+    pub const ALL: [CreateFormat; 7] = [
         CreateFormat::Zip,
+        CreateFormat::SevenZ,
         CreateFormat::Tar,
         CreateFormat::TarGz,
         CreateFormat::TarBz2,
@@ -38,7 +45,8 @@ impl CreateFormat {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Zip => "ZIP (deflate)",
+            Self::Zip => "ZIP",
+            Self::SevenZ => "7Z",
             Self::Tar => "TAR (uncompressed)",
             Self::TarGz => "TAR.GZ (gzip)",
             Self::TarBz2 => "TAR.BZ2 (bzip2)",
@@ -50,6 +58,7 @@ impl CreateFormat {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Zip => "zip",
+            Self::SevenZ => "7z",
             Self::Tar => "tar",
             Self::TarGz => "tar.gz",
             Self::TarBz2 => "tar.bz2",
@@ -63,6 +72,82 @@ impl CreateFormat {
         Self::ALL
             .iter()
             .any(|format| format.extension() == extension)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZipMethod {
+    Store,
+    #[default]
+    Deflate,
+    Bzip2,
+    Zstd,
+}
+
+impl ZipMethod {
+    pub const ALL: [Self; 4] = [Self::Store, Self::Deflate, Self::Bzip2, Self::Zstd];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Store => "Store",
+            Self::Deflate => "Deflate",
+            Self::Bzip2 => "Bzip2",
+            Self::Zstd => "Zstandard",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Compression {
+    SevenZ(i32),
+    ZipStore,
+    ZipDeflate(i32),
+    ZipBzip2(i32),
+    ZipZstd(i32),
+    Tar,
+    Gzip(i32),
+    Bzip2(i32),
+    Xz(i32),
+    Zstd(i32),
+}
+
+impl Compression {
+    pub fn new(format: CreateFormat, method: ZipMethod, level: i32) -> Self {
+        match format {
+            CreateFormat::SevenZ => Self::SevenZ(level),
+            CreateFormat::Zip => match method {
+                ZipMethod::Store => Self::ZipStore,
+                ZipMethod::Deflate => Self::ZipDeflate(level),
+                ZipMethod::Bzip2 => Self::ZipBzip2(level),
+                ZipMethod::Zstd => Self::ZipZstd(level),
+            },
+            CreateFormat::Tar => Self::Tar,
+            CreateFormat::TarGz => Self::Gzip(level),
+            CreateFormat::TarBz2 => Self::Bzip2(level),
+            CreateFormat::TarXz => Self::Xz(level),
+            CreateFormat::TarZst => Self::Zstd(level),
+        }
+    }
+
+    pub fn levels(self) -> Option<(i32, std::ops::RangeInclusive<i32>)> {
+        match self {
+            Self::SevenZ(n) => Some((n, 0..=9)),
+            Self::ZipStore | Self::Tar => None,
+            Self::ZipZstd(n) | Self::Zstd(n) => Some((n, -7..=22)),
+            Self::Xz(n) => Some((n, 0..=9)),
+            Self::ZipDeflate(n) | Self::ZipBzip2(n) | Self::Gzip(n) | Self::Bzip2(n) => {
+                Some((n, 1..=9))
+            }
+        }
+    }
+
+    pub fn presets(self) -> [i32; 3] {
+        match self {
+            Self::ZipZstd(_) | Self::Zstd(_) => [1, 3, 19],
+            Self::SevenZ(_) => [1, 5, 9],
+            Self::Xz(_) => [0, 6, 9],
+            _ => [1, 6, 9],
+        }
     }
 }
 
@@ -90,6 +175,9 @@ impl CreateProgress {
 
 #[derive(Debug, Clone, Default)]
 pub struct CreateSummary {
+    pub first_volume: Option<PathBuf>,
+    pub volume_count: usize,
+    pub archive_bytes: u64,
     pub files_added: usize,
     pub directories_added: usize,
     pub skipped_entries: usize,
@@ -147,9 +235,9 @@ impl CreateHandle {
 /// Starts archive creation on a worker thread.
 pub fn spawn_create(
     output: PathBuf,
-    format: CreateFormat,
+    compression: Compression,
     sources: Vec<PathBuf>,
-    level: u8,
+    options: CreateOptions,
 ) -> CreateHandle {
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
@@ -161,7 +249,14 @@ pub fn spawn_create(
             let _ = event_sender.send(event);
         };
 
-        match create_archive(&output, format, &sources, level, &worker_cancel, &mut emit) {
+        match create_with_options(
+            &output,
+            compression,
+            &sources,
+            &options,
+            &worker_cancel,
+            &mut emit,
+        ) {
             Ok(summary) => {
                 let _ = sender.send(CreateEvent::Finished(summary));
             }
@@ -176,11 +271,29 @@ pub fn spawn_create(
 
 /// Creates an archive synchronously from `sources` (files and/or folders).
 /// The caller is responsible for running this off the UI thread.
+#[cfg(test)]
 pub fn create_archive(
     output: &Path,
-    format: CreateFormat,
+    compression: Compression,
     sources: &[PathBuf],
-    level: u8,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(CreateEvent),
+) -> Result<CreateSummary, CreateError> {
+    create_with_options(
+        output,
+        compression,
+        sources,
+        &Default::default(),
+        cancel,
+        emit,
+    )
+}
+
+pub fn create_with_options(
+    output: &Path,
+    compression: Compression,
+    sources: &[PathBuf],
+    options: &CreateOptions,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(CreateEvent),
 ) -> Result<CreateSummary, CreateError> {
@@ -191,6 +304,13 @@ pub fn create_archive(
         return Err(CreateError::Cancelled);
     }
 
+    if let Some((level, range)) = compression.levels()
+        && !range.contains(&level)
+    {
+        return Err(CreateError::Archive(format!(
+            "Level {level} is outside {range:?}"
+        )));
+    }
     let plan = plan_sources(sources, cancel)?;
     if plan.entries.is_empty() {
         return Err(CreateError::NoSources);
@@ -222,13 +342,124 @@ pub fn create_archive(
         total_bytes: plan.total_bytes,
     });
 
-    let level = level.clamp(1, 9);
-    let summary = match format {
-        CreateFormat::Zip => write_zip(file, output, &plan, level, cancel, emit)?,
-        _ => write_tar(file, output, format, &plan, level, cancel, emit)?,
+    let zip = match compression {
+        Compression::ZipStore => Some((CompressionMethod::Stored, None)),
+        Compression::ZipDeflate(n) => Some((CompressionMethod::Deflated, Some(n))),
+        Compression::ZipBzip2(n) => Some((CompressionMethod::Bzip2, Some(n))),
+        Compression::ZipZstd(n) => Some((CompressionMethod::Zstd, Some(n))),
+        _ => None,
     };
+    let mut summary = if let Compression::SevenZ(level) = compression {
+        write_7z(file, output, &plan, level, options, cancel, emit)?
+    } else if let Some((method, level)) = zip {
+        write_zip(file, output, &plan, method, level, cancel, emit)?
+    } else {
+        write_tar(file, output, compression, &plan, cancel, emit)?
+    };
+    summary.archive_bytes = fs::metadata(output)
+        .map_err(|e| io_error("measure archive", output, e))?
+        .len();
 
     guard.disarm();
+    Ok(summary)
+}
+
+fn write_7z(
+    file: File,
+    output: &Path,
+    plan: &CreatePlan,
+    level: i32,
+    options: &CreateOptions,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(CreateEvent),
+) -> Result<CreateSummary, CreateError> {
+    use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
+    use sevenz_rust2::{ArchiveEntry as SevenZEntry, ArchiveWriter, Password};
+
+    let mut writer = ArchiveWriter::new(file)
+        .map_err(|err| CreateError::Archive(format!("Could not initialize 7z archive: {err}")))?;
+    let lzma2 = Lzma2Options::from_level(level.max(0) as u32);
+    if options.password.is_empty() {
+        writer.set_content_methods(vec![lzma2.into()]);
+    } else {
+        writer.set_content_methods(vec![
+            AesEncoderOptions::new(Password::new(options.password.as_str())).into(),
+            lzma2.into(),
+        ]);
+    }
+
+    let mut summary = CreateSummary {
+        first_volume: Some(output.to_path_buf()),
+        volume_count: 1,
+        skipped_entries: plan.skipped_entries,
+        warnings: plan.warnings.clone(),
+        ..Default::default()
+    };
+    let mut processed_files = 0_usize;
+    let mut bytes_written = 0_u64;
+
+    for entry in &plan.entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CreateError::Cancelled);
+        }
+
+        match entry.kind {
+            PlannedKind::Directory => {
+                let sz_entry = SevenZEntry::new_directory(&entry.archive_name);
+                writer
+                    .push_archive_entry(sz_entry, None::<&[u8]>)
+                    .map_err(|err| {
+                        CreateError::Archive(format!(
+                            "Could not add directory '{}': {err}",
+                            entry.archive_name
+                        ))
+                    })?;
+                summary.directories_added += 1;
+            }
+            PlannedKind::File => {
+                emit(CreateEvent::Progress(CreateProgress {
+                    current_file: entry.archive_name.clone(),
+                    processed_files,
+                    total_files: plan.total_files,
+                    bytes_written,
+                    total_bytes: plan.total_bytes,
+                    directories_added: summary.directories_added,
+                }));
+
+                let source_file = File::open(&entry.source)
+                    .map_err(|err| io_error("read source file", &entry.source, err))?;
+                let sz_entry = SevenZEntry::new_file(&entry.archive_name);
+                writer
+                    .push_archive_entry(sz_entry, Some(source_file))
+                    .map_err(|err| {
+                        CreateError::Archive(format!(
+                            "Could not compress '{}': {err}",
+                            entry.archive_name
+                        ))
+                    })?;
+
+                processed_files += 1;
+                bytes_written = bytes_written.saturating_add(entry.size);
+                summary.files_added += 1;
+                emit(CreateEvent::Progress(CreateProgress {
+                    current_file: entry.archive_name.clone(),
+                    processed_files,
+                    total_files: plan.total_files,
+                    bytes_written,
+                    total_bytes: plan.total_bytes,
+                    directories_added: summary.directories_added,
+                }));
+            }
+        }
+    }
+
+    writer.finish().map_err(|err| {
+        CreateError::Archive(format!(
+            "Could not finalize 7z archive {}: {err}",
+            output.display()
+        ))
+    })?;
+    summary.bytes_written = bytes_written;
     Ok(summary)
 }
 
@@ -359,6 +590,14 @@ fn plan_path(
     if file_type.is_file() {
         if seen.insert(archive_name.to_owned()) {
             let size = metadata.len();
+            if size > crate::extract::ExtractionLimits::default().max_file_bytes {
+                push_warning(
+                    &mut plan.warnings,
+                    format!(
+                        "{archive_name} exceeds CraftPack’s default per-file extraction limit."
+                    ),
+                );
+            }
             plan.total_files += 1;
             plan.total_bytes = plan.total_bytes.saturating_add(size);
             plan.entries.push(PlannedEntry {
@@ -379,19 +618,25 @@ fn plan_path(
     Ok(())
 }
 
+// Reserve headroom for incompressible data and block overhead near 4 GiB.
+fn needs_zip64(size: u64, stored: bool) -> bool {
+    let overhead = if stored { 0 } else { size / 50 + 1024 };
+    size.saturating_add(overhead) >= u64::from(u32::MAX)
+}
+
 fn write_zip(
     file: File,
     output: &Path,
     plan: &CreatePlan,
-    level: u8,
+    method: CompressionMethod,
+    level: Option<i32>,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(CreateEvent),
 ) -> Result<CreateSummary, CreateError> {
     let mut writer = ZipWriter::new(file);
     let options = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .compression_level(Some(i64::from(level)));
-
+        .compression_method(method)
+        .compression_level(level.map(i64::from));
     let mut summary = CreateSummary {
         warnings: plan.warnings.clone(),
         skipped_entries: plan.skipped_entries,
@@ -421,7 +666,8 @@ fn write_zip(
             PlannedKind::File => {
                 let mut source = File::open(&entry.source)
                     .map_err(|error| io_error("open source file", &entry.source, error))?;
-                writer.start_file(&entry.archive_name, options)?;
+                let large = needs_zip64(entry.size, method == CompressionMethod::Stored);
+                writer.start_file(&entry.archive_name, options.large_file(large))?;
 
                 emit(CreateEvent::Progress(CreateProgress {
                     current_file: entry.archive_name.clone(),
@@ -475,33 +721,32 @@ fn write_zip(
 fn write_tar(
     file: File,
     output: &Path,
-    format: CreateFormat,
+    compression: Compression,
     plan: &CreatePlan,
-    level: u8,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(CreateEvent),
 ) -> Result<CreateSummary, CreateError> {
-    let stream = match format {
-        CreateFormat::Tar => TarStream::Plain(file),
-        CreateFormat::TarGz => TarStream::Gz(flate2::write::GzEncoder::new(
+    let stream = match compression {
+        Compression::Tar => TarStream::Plain(file),
+        Compression::Gzip(level) => TarStream::Gz(flate2::write::GzEncoder::new(
             file,
-            flate2::Compression::new(u32::from(level)),
+            flate2::Compression::new(level as u32),
         )),
-        CreateFormat::TarBz2 => TarStream::Bz(bzip2::write::BzEncoder::new(
+        Compression::Bzip2(level) => TarStream::Bz(bzip2::write::BzEncoder::new(
             file,
-            bzip2::Compression::new(u32::from(level)),
+            bzip2::Compression::new(level as u32),
         )),
-        CreateFormat::TarXz => TarStream::Xz(Box::new(
-            lzma_rust2::XzWriter::new(file, lzma_rust2::XzOptions::with_preset(u32::from(level)))
+        Compression::Xz(level) => TarStream::Xz(Box::new(
+            lzma_rust2::XzWriter::new(file, lzma_rust2::XzOptions::with_preset(level as u32))
                 .map_err(|error| {
-                CreateError::Archive(format!("Could not start XZ encoder: {error}"))
-            })?,
+                    CreateError::Archive(format!("Could not start XZ encoder: {error}"))
+                })?,
         )),
-        CreateFormat::TarZst => TarStream::Zst(
-            zstd::stream::write::Encoder::new(file, i32::from(level))
+        Compression::Zstd(level) => TarStream::Zst(
+            zstd::stream::write::Encoder::new(file, level)
                 .map_err(|error| io_error("start Zstandard encoder", output, error))?,
         ),
-        CreateFormat::Zip => unreachable!("ZIP is handled separately"),
+        _ => unreachable!("ZIP is handled separately"),
     };
 
     let mut builder = tar::Builder::new(stream);
@@ -834,9 +1079,13 @@ mod tests {
     ) -> Result<CreateSummary, CreateError> {
         let cancel = AtomicBool::new(false);
         let mut events = Vec::new();
-        create_archive(output, format, sources, 6, &cancel, &mut |event| {
-            events.push(event)
-        })
+        create_archive(
+            output,
+            Compression::new(format, ZipMethod::Deflate, 6),
+            sources,
+            &cancel,
+            &mut |event| events.push(event),
+        )
     }
 
     fn sample_tree(dir: &Path) -> PathBuf {
@@ -846,6 +1095,151 @@ mod tests {
         fs::write(source.join("src/main.rs"), b"fn main() {}").unwrap();
         fs::write(source.join("src/empty.txt"), b"").unwrap();
         source
+    }
+
+    #[test]
+    fn zip_methods_preserve_contents_and_report_final_size() {
+        let dir = TestDir::new("methods");
+        let source = sample_tree(dir.path());
+        for (method, codec) in [
+            (ZipMethod::Store, CompressionMethod::Stored),
+            (ZipMethod::Deflate, CompressionMethod::Deflated),
+            (ZipMethod::Bzip2, CompressionMethod::Bzip2),
+            (ZipMethod::Zstd, CompressionMethod::Zstd),
+        ] {
+            let output = dir.path().join(format!("{method:?}.zip"));
+            let compression = Compression::new(CreateFormat::Zip, method, 6);
+            let level = compression.presets()[1];
+            let summary = create_archive(
+                &output,
+                Compression::new(CreateFormat::Zip, method, level),
+                std::slice::from_ref(&source),
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(summary.archive_bytes, fs::metadata(&output).unwrap().len());
+            assert_eq!(summary.bytes_written, 18);
+            let mut archive = zip::ZipArchive::new(File::open(&output).unwrap()).unwrap();
+            for name in [
+                "project/README.md",
+                "project/src/empty.txt",
+                "project/src/main.rs",
+            ] {
+                let mut entry = archive.by_name(name).unwrap();
+                assert_eq!(entry.compression(), codec);
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes, fs::read(dir.path().join(name)).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn presets_fit_their_encoder_and_hidden_levels_are_ignored() {
+        for format in CreateFormat::ALL {
+            for method in ZipMethod::ALL {
+                let settings = Compression::new(format, method, -42);
+                if let Some((_, range)) = settings.levels() {
+                    for level in settings.presets() {
+                        assert!(range.contains(&level));
+                    }
+                } else {
+                    assert!(
+                        format == CreateFormat::Tar
+                            || (format == CreateFormat::Zip && method == ZipMethod::Store)
+                    );
+                }
+            }
+        }
+        assert!(
+            Compression::new(CreateFormat::Tar, ZipMethod::Zstd, -42)
+                .levels()
+                .is_none()
+        );
+        assert!(
+            Compression::new(CreateFormat::Zip, ZipMethod::Store, -42)
+                .levels()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cancellation_removes_partial_archive() {
+        let dir = TestDir::new("cancel");
+        let source = sample_tree(dir.path());
+        let output = dir.path().join("cancel.zip");
+        let cancel = AtomicBool::new(false);
+        let result = create_archive(
+            &output,
+            Compression::ZipStore,
+            &[source],
+            &cancel,
+            &mut |event| {
+                if matches!(event, CreateEvent::Started { .. }) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(matches!(result, Err(CreateError::Cancelled)));
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn invalid_levels_do_not_create_output() {
+        let dir = TestDir::new("bad-level");
+        let source = sample_tree(dir.path());
+        let output = dir.path().join("new/output");
+        for compression in [
+            Compression::ZipDeflate(10),
+            Compression::Bzip2(0),
+            Compression::Zstd(-8),
+            Compression::Xz(-1),
+        ] {
+            assert!(matches!(
+                create_archive(
+                    &output,
+                    compression,
+                    std::slice::from_ref(&source),
+                    &AtomicBool::new(false),
+                    &mut |_| {}
+                ),
+                Err(CreateError::Archive(_))
+            ));
+            assert!(!output.parent().unwrap().exists());
+        }
+    }
+
+    #[test]
+    fn zip64_reserves_space_for_expansion() {
+        let limit = u64::from(u32::MAX);
+        assert!(!needs_zip64(1 << 30, false));
+        assert!(!needs_zip64(limit - 1, true));
+        assert!(needs_zip64(limit - 1, false));
+        assert!(needs_zip64(limit, true));
+        assert!(needs_zip64(limit + 1, false));
+    }
+
+    #[test]
+    #[ignore = "streams more than 4 GiB through the ZIP writer and reader"]
+    fn zip64_large_entry_round_trip() {
+        let dir = TestDir::new("zip64");
+        let source = dir.path().join("large");
+        let size = (1_u64 << 32) + 1;
+        File::create(&source).unwrap().set_len(size).unwrap();
+        let output = dir.path().join("large.zip");
+        create_archive(
+            &output,
+            Compression::ZipZstd(-1),
+            &[source],
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        let mut archive = zip::ZipArchive::new(File::open(output).unwrap()).unwrap();
+        let mut entry = archive.by_name("large").unwrap();
+        assert_eq!(entry.size(), size);
+        assert_eq!(io::copy(&mut entry, &mut io::sink()).unwrap(), size);
     }
 
     #[test]
@@ -902,7 +1296,7 @@ mod tests {
             let output = dir.path().join(format!("project.{}", format.extension()));
             let summary = run_create(&output, format, std::slice::from_ref(&source)).unwrap();
             assert_eq!(summary.files_added, 3, "{format:?}");
-            assert!(output.exists(), "{format:?}");
+            assert_eq!(summary.archive_bytes, fs::metadata(&output).unwrap().len());
 
             let entries = list_entries(&output).unwrap();
             assert!(
@@ -961,7 +1355,58 @@ mod tests {
         for format in CreateFormat::ALL {
             assert!(CreateFormat::is_supported_extension(format.extension()));
         }
-        assert!(!CreateFormat::is_supported_extension("rar"));
+        assert!(CreateFormat::is_supported_extension("7z"));
         assert!(ArchiveFormat::from_path(Path::new("a.tar.gz")).is_some());
+    }
+
+    #[test]
+    fn creates_and_decrypts_7z_archive_round_trip() {
+        let dir = TestDir::new("sevenz-round-trip");
+        let src_dir = dir.path.join("input");
+        fs::create_dir_all(&src_dir).unwrap();
+        let file_a = src_dir.join("note.txt");
+        fs::write(&file_a, b"open source 7z payload").unwrap();
+
+        let archive = dir.path.join("bundle.7z");
+        let cancel = AtomicBool::new(false);
+        let options = CreateOptions {
+            password: Arc::new(zeroize::Zeroizing::new("secret-pass".to_owned())),
+        };
+        let summary = create_with_options(
+            &archive,
+            Compression::SevenZ(5),
+            &[file_a],
+            &options,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(summary.files_added, 1);
+
+        let entries = crate::archive::list_with_password(&archive, "secret-pass", &cancel).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].encrypted);
+
+        let test_summary =
+            crate::test_archive::test_with_password(&archive, "secret-pass", &cancel, &mut |_| {})
+                .unwrap();
+        assert_eq!(test_summary.files_checked, 1);
+
+        let out_dir = dir.path.join("out");
+        let extract_summary = crate::extract::extract_with_password(
+            &archive,
+            "secret-pass",
+            &out_dir,
+            &ExtractionSelection::All,
+            &ExtractionLimits::default(),
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(extract_summary.files_extracted, 1);
+        assert_eq!(
+            fs::read(out_dir.join("note.txt")).unwrap(),
+            b"open source 7z payload"
+        );
     }
 }

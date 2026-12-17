@@ -102,7 +102,10 @@ impl TestHandle {
 }
 
 /// Starts archive testing on a worker thread.
-pub fn spawn_archive_test(archive_path: PathBuf) -> TestHandle {
+pub fn spawn_archive_test(
+    archive_path: PathBuf,
+    password: crate::archive::ArchivePassword,
+) -> TestHandle {
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
     let (sender, receiver) = mpsc::channel();
@@ -113,7 +116,7 @@ pub fn spawn_archive_test(archive_path: PathBuf) -> TestHandle {
             let _ = event_sender.send(event);
         };
 
-        match test_archive(&archive_path, &worker_cancel, &mut emit) {
+        match test_with_password(&archive_path, &password, &worker_cancel, &mut emit) {
             Ok(summary) => {
                 let _ = sender.send(TestEvent::Finished(summary));
             }
@@ -132,20 +135,181 @@ pub fn spawn_archive_test(archive_path: PathBuf) -> TestHandle {
 ///
 /// The caller is responsible for running this off the UI thread. Nothing is
 /// written to disk; only a 64 KiB buffer is used per entry.
+#[cfg(test)]
 pub fn test_archive(
     archive_path: &Path,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(TestEvent),
 ) -> Result<TestSummary, TestError> {
+    test_with_password(archive_path, "", cancel, emit)
+}
+
+pub fn test_with_password(
+    archive_path: &Path,
+    password: &str,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(TestEvent),
+) -> Result<TestSummary, TestError> {
     match ArchiveFormat::detect(archive_path) {
-        Ok(ArchiveFormat::Zip) => test_zip_archive(archive_path, cancel, emit),
+        Ok(ArchiveFormat::SevenZ) => test_7z_archive(archive_path, password, cancel, emit),
+        Ok(ArchiveFormat::Zip) => test_zip_archive(archive_path, password, cancel, emit),
         Ok(format) => test_tar_archive(archive_path, format, cancel, emit),
         Err(error) => Err(TestError::UnsupportedFormat(error.to_string())),
     }
 }
 
+fn test_7z_archive(
+    archive_path: &Path,
+    password: &str,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(TestEvent),
+) -> Result<TestSummary, TestError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(TestSummary {
+            cancelled: true,
+            ..Default::default()
+        });
+    }
+
+    let pass = if password.is_empty() {
+        sevenz_rust2::Password::empty()
+    } else {
+        sevenz_rust2::Password::new(password)
+    };
+    let mut reader = match sevenz_rust2::ArchiveReader::open(archive_path, pass) {
+        Ok(reader) => reader,
+        Err(sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_)) => {
+            return Err(TestError::Encrypted {
+                entry: archive_path.display().to_string(),
+            });
+        }
+        Err(err) => {
+            return Err(TestError::Malformed {
+                message: err.to_string(),
+            });
+        }
+    };
+
+    let total_files = reader
+        .archive()
+        .files
+        .iter()
+        .filter(|e| !e.is_directory())
+        .count();
+    let directories_skipped = reader.archive().files.len().saturating_sub(total_files);
+    let total_bytes: u64 = reader
+        .archive()
+        .files
+        .iter()
+        .filter(|e| !e.is_directory())
+        .map(|e| e.size())
+        .sum();
+
+    emit(TestEvent::Started {
+        total_files,
+        total_bytes,
+        directories_skipped,
+    });
+
+    let mut summary = TestSummary {
+        total_files,
+        total_bytes,
+        directories_skipped,
+        ..Default::default()
+    };
+    let mut bytes_processed = 0_u64;
+    let mut aborted: Option<TestError> = None;
+
+    let iter_result = reader.for_each_entries(|entry, data_reader| {
+        if cancel.load(Ordering::Relaxed) {
+            summary.cancelled = true;
+            summary.bytes_checked = bytes_processed;
+            return Ok(false);
+        }
+        if entry.is_directory() {
+            return Ok(true);
+        }
+
+        let name = entry.name().replace('\\', "/");
+        emit(TestEvent::Progress(TestProgress {
+            current_file: name.clone(),
+            files_checked: summary.files_checked,
+            total_files,
+            bytes_processed,
+            total_bytes,
+            directories_skipped,
+        }));
+
+        let mut buffer = [0_u8; TEST_BUFFER_SIZE];
+        let mut entry_bytes = 0_u64;
+        let mut last_emit = Instant::now();
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                summary.cancelled = true;
+                summary.bytes_checked = bytes_processed;
+                return Ok(false);
+            }
+            let read = match data_reader.read(&mut buffer) {
+                Ok(n) => n,
+                Err(err) => {
+                    aborted = Some(classify_read_error(&name, err));
+                    return Ok(false);
+                }
+            };
+            if read == 0 {
+                break;
+            }
+            entry_bytes = entry_bytes.saturating_add(read as u64);
+            if last_emit.elapsed() >= PROGRESS_INTERVAL {
+                emit(TestEvent::Progress(TestProgress {
+                    current_file: name.clone(),
+                    files_checked: summary.files_checked,
+                    total_files,
+                    bytes_processed: bytes_processed.saturating_add(entry_bytes),
+                    total_bytes,
+                    directories_skipped,
+                }));
+                last_emit = Instant::now();
+            }
+        }
+
+        bytes_processed = bytes_processed.saturating_add(entry_bytes);
+        summary.files_checked += 1;
+        summary.bytes_checked = bytes_processed;
+        emit(TestEvent::Progress(TestProgress {
+            current_file: name,
+            files_checked: summary.files_checked,
+            total_files,
+            bytes_processed,
+            total_bytes,
+            directories_skipped,
+        }));
+        Ok(true)
+    });
+
+    if let Some(err) = aborted {
+        return Err(err);
+    }
+    match iter_result {
+        Ok(_) => Ok(summary),
+        Err(sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_)) => {
+            Err(TestError::Encrypted {
+                entry: archive_path.display().to_string(),
+            })
+        }
+        Err(sevenz_rust2::Error::ChecksumVerificationFailed) => Err(TestError::Corrupted {
+            entry: archive_path.display().to_string(),
+            message: "7z checksum verification failed".to_owned(),
+        }),
+        Err(err) => Err(TestError::Malformed {
+            message: err.to_string(),
+        }),
+    }
+}
+
 fn test_zip_archive(
     archive_path: &Path,
+    password: &str,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(TestEvent),
 ) -> Result<TestSummary, TestError> {
@@ -205,7 +369,7 @@ fn test_zip_archive(
             continue;
         }
 
-        if encrypted {
+        if encrypted && password.is_empty() {
             return Err(TestError::Encrypted { entry: name });
         }
 
@@ -218,9 +382,15 @@ fn test_zip_archive(
             directories_skipped,
         }));
 
-        let mut entry = archive
-            .by_index(index)
-            .map_err(|error| classify_entry_error(&name, error))?;
+        let mut entry = if encrypted {
+            archive
+                .by_index_decrypt(index, password.as_bytes())
+                .map_err(|error| classify_entry_error(&name, error))?
+        } else {
+            archive
+                .by_index(index)
+                .map_err(|error| classify_entry_error(&name, error))?
+        };
         let mut buffer = [0_u8; TEST_BUFFER_SIZE];
         let mut entry_bytes = 0_u64;
         let mut last_emit = Instant::now();
@@ -1022,7 +1192,7 @@ mod tests {
                     .finish()
                     .unwrap();
             }
-            ArchiveFormat::Zip => unreachable!(),
+            ArchiveFormat::Zip | ArchiveFormat::SevenZ => unreachable!(),
         }
     }
 
@@ -1116,5 +1286,102 @@ mod tests {
         assert_eq!(before, after);
         assert!(!dir.path.join("hello.txt").exists());
         assert!(!dir.path.join("folder").exists());
+    }
+
+    fn crc32_byte(crc: u32, byte: u8) -> u32 {
+        let mut value = crc ^ u32::from(byte);
+        for _ in 0..8 {
+            value = if value & 1 != 0 {
+                (value >> 1) ^ 0xedb8_8320
+            } else {
+                value >> 1
+            };
+        }
+        value
+    }
+
+    fn zipcrypto_encrypt(data: &[u8], crc: u32, password: &[u8]) -> Vec<u8> {
+        let mut keys = [0x1234_5678_u32, 0x2345_6789_u32, 0x3456_7890_u32];
+        let update = |keys: &mut [u32; 3], byte: u8| {
+            keys[0] = crc32_byte(keys[0], byte);
+            keys[1] = keys[1]
+                .wrapping_add(keys[0] & 0xff)
+                .wrapping_mul(134_775_813)
+                .wrapping_add(1);
+            keys[2] = crc32_byte(keys[2], (keys[1] >> 24) as u8);
+        };
+        let stream_byte = |keys: &[u32; 3]| -> u8 {
+            let temp = (keys[2] | 2) as u16;
+            ((temp.wrapping_mul(temp ^ 1)) >> 8) as u8
+        };
+
+        for &byte in password {
+            update(&mut keys, byte);
+        }
+
+        let mut out = Vec::with_capacity(12 + data.len());
+        let mut header = [0x5a_u8; 12];
+        header[11] = (crc >> 24) as u8;
+        for byte in header.into_iter().chain(data.iter().copied()) {
+            let key = stream_byte(&keys);
+            update(&mut keys, byte);
+            out.push(byte ^ key);
+        }
+        out
+    }
+
+    #[test]
+    fn encrypted_entry_passes_with_correct_password() {
+        let dir = TestDir::new("encrypted-pass");
+        let archive = dir.path.join("archive.zip");
+        let data = b"top secret payload";
+        let crc = crc32(data);
+        let encrypted = zipcrypto_encrypt(data, crc, b"hunter2");
+        write_raw_zip(
+            &archive,
+            &[RawEntry {
+                name: "secret.txt",
+                data: &encrypted,
+                crc,
+                method: 0,
+                flags: 1,
+            }],
+        );
+
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let summary = test_with_password(&archive, "hunter2", &cancel, &mut |event| {
+            events.push(event)
+        })
+        .unwrap();
+
+        assert_eq!(summary.files_checked, 1);
+        assert_eq!(summary.bytes_checked, data.len() as u64);
+    }
+
+    #[test]
+    fn encrypted_entry_rejects_wrong_password() {
+        let dir = TestDir::new("encrypted-fail");
+        let archive = dir.path.join("archive.zip");
+        let data = b"top secret payload";
+        let crc = crc32(data);
+        let encrypted = zipcrypto_encrypt(data, crc, b"hunter2");
+        write_raw_zip(
+            &archive,
+            &[RawEntry {
+                name: "secret.txt",
+                data: &encrypted,
+                crc,
+                method: 0,
+                flags: 1,
+            }],
+        );
+
+        let cancel = AtomicBool::new(false);
+        let err = test_with_password(&archive, "wrong", &cancel, &mut |_| {}).unwrap_err();
+        assert!(matches!(
+            err,
+            TestError::Encrypted { .. } | TestError::Corrupted { .. }
+        ));
     }
 }

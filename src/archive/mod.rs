@@ -1,8 +1,13 @@
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use zeroize::Zeroizing;
+
+pub type ArchivePassword = Arc<Zeroizing<String>>;
+pub const PASSWORD_REQUIRED: &str = "Enter the archive password.";
 
 #[derive(Debug, Clone)]
 pub struct ArchiveEntry {
@@ -10,12 +15,14 @@ pub struct ArchiveEntry {
     pub size: u64,
     pub compressed_size: u64,
     pub is_dir: bool,
+    pub encrypted: bool,
 }
 
 /// Archive containers CraftPack can open, browse, extract and test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFormat {
     Zip,
+    SevenZ,
     Tar,
     TarGz,
     TarBz2,
@@ -28,7 +35,7 @@ impl ArchiveFormat {
     /// compound extensions such as `tar.gz` are represented by their final
     /// component (`gz`).
     pub const OPEN_EXTENSIONS: &'static [&'static str] = &[
-        "zip", "tar", "gz", "tgz", "bz2", "tbz2", "tbz", "xz", "txz", "zst", "tzst",
+        "zip", "7z", "tar", "gz", "tgz", "bz2", "tbz2", "tbz", "xz", "txz", "zst", "tzst",
     ];
 
     /// Best-effort detection from the file name alone.
@@ -47,6 +54,8 @@ impl ArchiveFormat {
             Some(Self::TarZst)
         } else if name.ends_with(".tar") {
             Some(Self::Tar)
+        } else if name.ends_with(".7z") {
+            Some(Self::SevenZ)
         } else if name.ends_with(".zip") {
             Some(Self::Zip)
         } else {
@@ -55,6 +64,9 @@ impl ArchiveFormat {
     }
 
     fn from_magic(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) {
+            return Some(Self::SevenZ);
+        }
         if bytes.starts_with(b"PK\x03\x04")
             || bytes.starts_with(b"PK\x05\x06")
             || bytes.starts_with(b"PK\x07\x08")
@@ -96,7 +108,7 @@ impl ArchiveFormat {
         }
 
         bail!(
-            "Unsupported archive format for {} (supported: ZIP, TAR, TAR.GZ, TAR.BZ2, TAR.ZST)",
+            "Unsupported archive format for {} (supported: ZIP, 7Z, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST)",
             path.display()
         )
     }
@@ -104,6 +116,7 @@ impl ArchiveFormat {
     pub fn label(self) -> &'static str {
         match self {
             Self::Zip => "ZIP",
+            Self::SevenZ => "7Z",
             Self::Tar => "TAR",
             Self::TarGz => "TAR.GZ",
             Self::TarBz2 => "TAR.BZ2",
@@ -115,6 +128,7 @@ impl ArchiveFormat {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Zip => "zip",
+            Self::SevenZ => "7z",
             Self::Tar => "tar",
             Self::TarGz => "tar.gz",
             Self::TarBz2 => "tar.bz2",
@@ -126,11 +140,67 @@ impl ArchiveFormat {
 
 /// Reads archive metadata for every supported container. Does not extract
 /// file contents.
+#[cfg(test)]
 pub fn list_entries(path: &Path) -> Result<Vec<ArchiveEntry>> {
+    list_with_password(path, "", &std::sync::atomic::AtomicBool::new(false))
+}
+pub fn list_with_password(
+    path: &Path,
+    password: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<ArchiveEntry>> {
+    let _ = cancel;
     match ArchiveFormat::detect(path)? {
+        ArchiveFormat::SevenZ => list_7z_entries(path, password),
         ArchiveFormat::Zip => list_zip_entries(path),
         format => list_tar_entries(path, format),
     }
+}
+
+/// Reads 7z archive metadata. Does not extract file contents.
+pub fn list_7z_entries(path: &Path, password: &str) -> Result<Vec<ArchiveEntry>> {
+    let pass = if password.is_empty() {
+        sevenz_rust2::Password::empty()
+    } else {
+        sevenz_rust2::Password::new(password)
+    };
+    let reader = match sevenz_rust2::ArchiveReader::open(path, pass) {
+        Ok(reader) => reader,
+        Err(sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_)) => {
+            bail!(PASSWORD_REQUIRED);
+        }
+        Err(err) => {
+            return Err(anyhow::Error::msg(err.to_string()))
+                .with_context(|| format!("Could not open 7z archive {}", path.display()));
+        }
+    };
+
+    let archive = reader.archive();
+    let encrypted_header = !password.is_empty();
+    let mut entries = Vec::with_capacity(archive.files.len());
+    for file in &archive.files {
+        let mut name = file.name().replace('\\', "/");
+        if name.is_empty() {
+            continue;
+        }
+        if file.is_directory() && !name.ends_with('/') {
+            name.push('/');
+        }
+        let encrypted = encrypted_header
+            || archive.blocks.iter().any(|block| {
+                block.coders.iter().any(|coder| {
+                    coder.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256
+                })
+            });
+        entries.push(ArchiveEntry {
+            name,
+            size: file.size(),
+            compressed_size: file.compressed_size,
+            is_dir: file.is_directory(),
+            encrypted,
+        });
+    }
+    Ok(entries)
 }
 
 /// Reads ZIP central-directory metadata. Does not extract file contents.
@@ -141,13 +211,14 @@ pub fn list_zip_entries(path: &Path) -> Result<Vec<ArchiveEntry>> {
     let mut entries = Vec::with_capacity(zip.len());
     for index in 0..zip.len() {
         let entry = zip
-            .by_index(index)
+            .by_index_raw(index)
             .with_context(|| format!("Could not read ZIP entry {index}"))?;
         entries.push(ArchiveEntry {
             name: entry.name().to_owned(),
             size: entry.size(),
             compressed_size: entry.compressed_size(),
             is_dir: entry.is_dir(),
+            encrypted: entry.encrypted(),
         });
     }
     Ok(entries)
@@ -157,6 +228,7 @@ pub fn list_zip_entries(path: &Path) -> Result<Vec<ArchiveEntry>> {
 pub(crate) fn open_tar_reader(path: &Path, format: ArchiveFormat) -> Result<Box<dyn Read>> {
     let file = File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
     let reader: Box<dyn Read> = match format {
+        ArchiveFormat::SevenZ => bail!("7z archives are not TAR streams"),
         ArchiveFormat::Zip => bail!("ZIP archives are not TAR streams"),
         ArchiveFormat::Tar => Box::new(BufReader::new(file)),
         ArchiveFormat::TarGz => Box::new(flate2::read::GzDecoder::new(BufReader::new(file))),
@@ -199,6 +271,7 @@ pub fn list_tar_entries(path: &Path, format: ArchiveFormat) -> Result<Vec<Archiv
             size,
             compressed_size: size,
             is_dir,
+            encrypted: false,
         });
     }
 
@@ -275,7 +348,7 @@ mod tests {
                     .finish()
                     .unwrap();
             }
-            ArchiveFormat::Zip => unreachable!(),
+            ArchiveFormat::Zip | ArchiveFormat::SevenZ => unreachable!(),
         }
     }
 
@@ -313,7 +386,10 @@ mod tests {
             ArchiveFormat::from_path(Path::new("a.txz")),
             Some(ArchiveFormat::TarXz)
         );
-        assert_eq!(ArchiveFormat::from_path(Path::new("a.rar")), None);
+        assert_eq!(
+            ArchiveFormat::from_path(Path::new("a.7z")),
+            Some(ArchiveFormat::SevenZ)
+        );
     }
 
     #[test]
@@ -324,6 +400,13 @@ mod tests {
         assert_eq!(
             ArchiveFormat::detect(&zip_path).unwrap(),
             ArchiveFormat::Zip
+        );
+
+        let sevenz_path = dir.join("actually-7z.bin");
+        std::fs::write(&sevenz_path, [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00]).unwrap();
+        assert_eq!(
+            ArchiveFormat::detect(&sevenz_path).unwrap(),
+            ArchiveFormat::SevenZ
         );
 
         let gz_path = dir.join("actually-gzip.bin");

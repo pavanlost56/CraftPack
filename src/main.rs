@@ -7,13 +7,18 @@ use eframe::egui;
 use egui::{Color32, RichText};
 
 mod archive;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 mod create;
 mod extract;
 mod test_archive;
 
-use archive::{ArchiveEntry, ArchiveFormat, list_entries};
+use archive::{ArchiveEntry, ArchiveFormat, ArchivePassword};
 use create::{
-    CreateEvent, CreateFormat, CreateHandle, CreateProgress, CreateSummary, spawn_create,
+    Compression, CreateEvent, CreateFormat, CreateHandle, CreateOptions, CreateProgress,
+    CreateSummary, ZipMethod, spawn_create,
 };
 use extract::{
     ExtractionEvent, ExtractionHandle, ExtractionLimits, ExtractionProgress, ExtractionSelection,
@@ -31,10 +36,16 @@ const HOVERED_ROW_FILL: Color32 = Color32::from_rgb(43, 44, 48);
 const PATH_TEXT_COLOR: Color32 = Color32::from_rgb(190, 193, 197);
 const METADATA_TEXT_COLOR: Color32 = Color32::from_rgb(166, 169, 174);
 
+fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+        .expect("embedded CraftPack icon must be a valid PNG")
+}
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("CraftPack")
+            .with_icon(app_icon())
             .with_inner_size([980.0, 640.0])
             .with_min_inner_size([760.0, 480.0]),
         ..Default::default()
@@ -48,8 +59,29 @@ fn main() -> eframe::Result {
 }
 
 struct PendingLoad {
+    password: ArchivePassword,
+    cancel: Arc<AtomicBool>,
     path: PathBuf,
     receiver: Receiver<Result<Vec<ArchiveEntry>, String>>,
+}
+
+#[derive(Default)]
+struct UnlockState {
+    password: ArchivePassword,
+    unlock: Option<PathBuf>,
+    secret: zeroize::Zeroizing<String>,
+    message: String,
+}
+
+fn password_field(ui: &mut egui::Ui, secret: &mut String, hint: &str) -> egui::Response {
+    let mut field = egui::TextEdit::singleline(secret)
+        .password(true)
+        .desired_width(165.)
+        .hint_text(hint)
+        .show(ui);
+    field.state.clear_undoer();
+    field.state.store(ui.ctx(), field.response.id);
+    field.response.response
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +100,11 @@ enum ExtractionStatus {
 
 struct ExtractionDialog {
     open: bool,
+    decrypt_mode: bool,
+    extract_into_folder: bool,
+    overwrite_existing: bool,
     destination: String,
+    password: zeroize::Zeroizing<String>,
     scope: ExtractionScope,
     progress: ExtractionProgress,
     status: ExtractionStatus,
@@ -80,7 +116,11 @@ impl Default for ExtractionDialog {
     fn default() -> Self {
         Self {
             open: false,
+            decrypt_mode: false,
+            extract_into_folder: true,
+            overwrite_existing: false,
             destination: String::new(),
+            password: zeroize::Zeroizing::new(String::new()),
             scope: ExtractionScope::All,
             progress: ExtractionProgress::default(),
             status: ExtractionStatus::Configuring,
@@ -126,6 +166,7 @@ impl TestDialog {
 
 #[derive(Debug)]
 enum CreateStatus {
+    Cancelled,
     Configuring,
     Running,
     Completed(CreateSummary),
@@ -133,10 +174,14 @@ enum CreateStatus {
 }
 
 struct CreateDialog {
+    secret: zeroize::Zeroizing<String>,
+    confirm: zeroize::Zeroizing<String>,
     open: bool,
     format: CreateFormat,
-    level: u8,
+    method: ZipMethod,
+    level: i32,
     output: String,
+    custom_output: bool,
     sources: Vec<PathBuf>,
     progress: CreateProgress,
     status: CreateStatus,
@@ -149,8 +194,12 @@ impl Default for CreateDialog {
         Self {
             open: false,
             format: CreateFormat::default(),
+            method: ZipMethod::default(),
+            secret: Default::default(),
+            confirm: Default::default(),
             level: 6,
             output: String::new(),
+            custom_output: false,
             sources: Vec::new(),
             progress: CreateProgress::default(),
             status: CreateStatus::Configuring,
@@ -161,6 +210,111 @@ impl Default for CreateDialog {
 }
 
 impl CreateDialog {
+    fn output_error(&self) -> Option<String> {
+        let path = self.output.trim();
+        if path.is_empty() {
+            return Some("Choose where to save the archive.".into());
+        }
+        if self.format == CreateFormat::SevenZ
+            && (self.secret.len() > 120 || self.secret.chars().any(char::is_control))
+        {
+            return Some(
+                "Choose a password of at most 120 UTF-8 bytes without control characters.".into(),
+            );
+        }
+        if self.format == CreateFormat::SevenZ && self.secret != self.confirm {
+            return Some("Passwords do not match.".into());
+        }
+        let suffix = format!(".{}", self.format.extension());
+        if !path.to_ascii_lowercase().ends_with(&suffix) {
+            return Some(format!(
+                "Use a {suffix} filename for {} output.",
+                self.format.label()
+            ));
+        }
+        None
+    }
+
+    fn compression(&self) -> Compression {
+        Compression::new(self.format, self.method, self.level)
+    }
+
+    fn show_compression(&mut self, ui: &mut egui::Ui) {
+        let previous = (self.format, self.method);
+        ui.horizontal(|ui| {
+            ui.label("Format");
+            egui::ComboBox::from_id_salt("create-format")
+                .selected_text(self.format.label())
+                .width(175.0)
+                .show_ui(ui, |ui| {
+                    for format in CreateFormat::ALL {
+                        if ui
+                            .selectable_value(&mut self.format, format, format.label())
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                    }
+                });
+            if self.format == CreateFormat::Zip {
+                ui.label("Method");
+                egui::ComboBox::from_id_salt("zip-method")
+                    .selected_text(self.method.label())
+                    .show_ui(ui, |ui| {
+                        for method in ZipMethod::ALL {
+                            if ui
+                                .selectable_value(&mut self.method, method, method.label())
+                                .clicked()
+                            {
+                                ui.close();
+                            }
+                        }
+                    });
+            }
+        });
+        let compression = self.compression();
+        let presets = compression.presets();
+        if previous != (self.format, self.method) {
+            self.level = presets[1];
+            self.secret = Default::default();
+            self.confirm = Default::default();
+        }
+        if self.format == CreateFormat::SevenZ {
+            ui.horizontal(|ui| {
+                ui.label("Password");
+                password_field(ui, &mut self.secret, "Optional");
+                password_field(ui, &mut self.confirm, "Confirm password");
+            });
+        }
+        if let Some((_, range)) = compression.levels() {
+            ui.horizontal(|ui| {
+                for (label, value) in ["Fast", "Normal", "Best"].into_iter().zip(presets) {
+                    ui.selectable_value(&mut self.level, value, label);
+                }
+                ui.separator();
+                ui.label("Level");
+                ui.add(egui::Slider::new(&mut self.level, range));
+            });
+        }
+        if self.format == CreateFormat::Zip
+            && matches!(self.method, ZipMethod::Bzip2 | ZipMethod::Zstd)
+        {
+            ui.small("Some ZIP readers require Deflate or Store.");
+        }
+        match self.compression() {
+            Compression::ZipStore | Compression::Tar => {
+                ui.small("Files will be stored without compression.");
+            }
+            Compression::Zstd(_) | Compression::ZipZstd(_) => {
+                ui.small("Negative levels favor speed. Zero uses the library default. High levels use more memory.");
+            }
+            Compression::Xz(_) => {
+                ui.small("High XZ presets can require substantial memory.");
+            }
+            _ => {}
+        }
+    }
+
     fn is_running(&self) -> bool {
         self.job.is_some()
     }
@@ -261,6 +415,9 @@ impl ExtractionDialog {
 }
 
 struct CraftPackApp {
+    logo: Option<egui::TextureHandle>,
+    closing: bool,
+    unlock: UnlockState,
     archive_path: Option<PathBuf>,
     archive_format: Option<ArchiveFormat>,
     entries: Vec<ArchiveEntry>,
@@ -280,7 +437,14 @@ struct CraftPackApp {
 impl CraftPackApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         Self::setup_theme(&cc.egui_ctx);
+        Self::empty()
+    }
+
+    fn empty() -> Self {
         Self {
+            logo: None,
+            closing: false,
+            unlock: Default::default(),
             archive_path: None,
             archive_format: None,
             entries: Vec::new(),
@@ -346,6 +510,10 @@ impl CraftPackApp {
     }
 
     fn begin_load(&mut self, path: PathBuf) {
+        self.begin_load_with_password(path, Default::default());
+    }
+
+    fn begin_load_with_password(&mut self, path: PathBuf, password: ArchivePassword) {
         if self.extraction.is_running() {
             self.status = "Cancel the active extraction before loading an archive.".to_owned();
             return;
@@ -360,14 +528,23 @@ impl CraftPackApp {
         }
 
         let load_path = path.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let key = password.clone();
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = list_entries(&load_path).map_err(|error| format!("{error:#}"));
+            let result = archive::list_with_password(&load_path, &key, &stop)
+                .map_err(|error| format!("{error:#}"));
             let _ = sender.send(result);
         });
 
         self.status = format!("Loading {}...", path.display());
-        self.pending_load = Some(PendingLoad { path, receiver });
+        self.pending_load = Some(PendingLoad {
+            path,
+            receiver,
+            cancel,
+            password,
+        });
     }
 
     fn poll_load(&mut self, ctx: &egui::Context) {
@@ -382,7 +559,19 @@ impl CraftPackApp {
                     return;
                 };
                 match result {
-                    Ok(entries) => self.finish_load(pending.path, entries),
+                    Ok(entries) => {
+                        self.unlock.password = pending.password;
+                        self.finish_load(pending.path, entries)
+                    }
+                    Err(e) if e == archive::PASSWORD_REQUIRED => {
+                        self.status = "Password required.".into();
+                        self.unlock.message = if pending.password.is_empty() {
+                            String::new()
+                        } else {
+                            "Incorrect password. Try again.".into()
+                        };
+                        self.unlock.unlock = Some(pending.path);
+                    }
                     Err(error) => self.status = format!("Could not open archive: {error}"),
                 }
             }
@@ -428,7 +617,8 @@ impl CraftPackApp {
             self.search.clear();
         }
 
-        self.status = format!("Opened {filename} — {count} entries");
+        let noun = if count == 1 { "entry" } else { "entries" };
+        self.status = format!("Opened {filename} — {count} {noun}");
     }
 
     fn refresh_archive(&mut self) {
@@ -450,7 +640,7 @@ impl CraftPackApp {
         if self.pending_load.is_some() {
             return;
         }
-        self.begin_load(path);
+        self.begin_load_with_password(path, self.unlock.password.clone());
     }
 
     fn close_archive(&mut self) {
@@ -466,6 +656,10 @@ impl CraftPackApp {
             self.status = "Cancel the active compression before closing the archive.".to_owned();
             return;
         }
+        if let Some(pending) = self.pending_load.take() {
+            pending.cancel.store(true, Ordering::Relaxed);
+        }
+        self.unlock.password = Default::default();
         self.archive_path = None;
         self.archive_format = None;
         self.entries.clear();
@@ -499,6 +693,7 @@ impl CraftPackApp {
 
         self.extraction.open = true;
         if !self.extraction.is_running() {
+            self.extraction.decrypt_mode = false;
             self.extraction.scope = if self.selected_names.is_empty() {
                 ExtractionScope::All
             } else {
@@ -507,9 +702,37 @@ impl CraftPackApp {
             self.extraction.status = ExtractionStatus::Configuring;
             self.extraction.progress = ExtractionProgress::default();
             self.extraction.cancelling = false;
+            if self.extraction.password.is_empty() && !self.unlock.password.is_empty() {
+                self.extraction.password = (*self.unlock.password).clone();
+            }
             if self.extraction.destination.trim().is_empty() {
-                self.extraction.destination =
-                    default_extraction_destination(&path).display().to_string();
+                self.extraction.destination = default_extraction_base(&path).display().to_string();
+            }
+        }
+    }
+
+    fn open_decrypt_dialog(&mut self) {
+        let Some(path) = self.archive_path.clone() else {
+            self.status = "Open an archive before decrypting.".to_owned();
+            return;
+        };
+
+        self.extraction.open = true;
+        if !self.extraction.is_running() {
+            self.extraction.decrypt_mode = true;
+            self.extraction.scope = if self.selected_names.is_empty() {
+                ExtractionScope::All
+            } else {
+                ExtractionScope::Selected
+            };
+            self.extraction.status = ExtractionStatus::Configuring;
+            self.extraction.progress = ExtractionProgress::default();
+            self.extraction.cancelling = false;
+            if self.extraction.password.is_empty() && !self.unlock.password.is_empty() {
+                self.extraction.password = (*self.unlock.password).clone();
+            }
+            if self.extraction.destination.trim().is_empty() {
+                self.extraction.destination = default_extraction_base(&path).display().to_string();
             }
         }
     }
@@ -558,18 +781,48 @@ impl CraftPackApp {
             }
         };
 
+        if self.extraction.decrypt_mode && self.extraction.password.is_empty() {
+            self.extraction.status =
+                ExtractionStatus::Failed("Enter a password to decrypt.".to_owned());
+            return;
+        }
+
+        let password = if self.extraction.password.is_empty() {
+            self.unlock.password.clone()
+        } else {
+            let password = Arc::new(self.extraction.password.clone());
+            if matches!(
+                self.archive_format,
+                Some(ArchiveFormat::Zip | ArchiveFormat::SevenZ)
+            ) {
+                self.unlock.password = password.clone();
+            }
+            password
+        };
+
+        let target_destination = resolved_extraction_destination(
+            &archive,
+            Path::new(&destination),
+            self.extraction.extract_into_folder,
+        );
+        let target_display = target_destination.display().to_string();
+
         let handle = spawn_extraction(
             archive,
-            PathBuf::from(&destination),
+            target_destination,
             selection,
-            ExtractionLimits::default(),
+            ExtractionLimits {
+                overwrite_existing: self.extraction.overwrite_existing,
+                ..ExtractionLimits::default()
+            },
+            password,
         );
 
         self.extraction.job = Some(handle);
         self.extraction.status = ExtractionStatus::Running;
         self.extraction.cancelling = false;
         self.extraction.progress = ExtractionProgress::default();
-        self.status = format!("Extracting to {destination}...");
+        self.status = format!("Extracting to {target_display}...");
     }
 
     fn poll_extraction(&mut self, ctx: &egui::Context) {
@@ -694,7 +947,7 @@ impl CraftPackApp {
             return;
         }
 
-        let handle = spawn_archive_test(archive);
+        let handle = spawn_archive_test(archive, self.unlock.password.clone());
         self.test.job = Some(handle);
         self.test.status = TestStatus::Running;
         self.test.cancelling = false;
@@ -789,6 +1042,11 @@ impl CraftPackApp {
             return;
         }
 
+        if !self.create.open && matches!(self.create.status, CreateStatus::Completed(_)) {
+            self.create = CreateDialog::default();
+        }
+        self.extraction.open = false;
+        self.test.open = false;
         self.create.open = true;
         if !self.create.is_running() {
             self.create.status = CreateStatus::Configuring;
@@ -828,10 +1086,10 @@ impl CraftPackApp {
     }
 
     fn refresh_create_output(&mut self) {
-        if !self.create.output.trim().is_empty() {
-            return;
+        if !self.create.custom_output {
+            self.create.output = self.default_create_output();
         }
-        self.create.output = self.default_create_output();
+        self.create.status = CreateStatus::Configuring;
     }
 
     fn default_create_output(&self) -> String {
@@ -882,10 +1140,8 @@ impl CraftPackApp {
         let mut base = name.clone();
         for format in CreateFormat::ALL {
             let suffix = format!(".{}", format.extension());
-            if let Some(stripped) = name.strip_suffix(&suffix)
-                && !stripped.is_empty()
-            {
-                base = stripped.to_owned();
+            if name.to_ascii_lowercase().ends_with(&suffix) && name.len() > suffix.len() {
+                base.truncate(name.len() - suffix.len());
                 break;
             }
         }
@@ -914,6 +1170,7 @@ impl CraftPackApp {
 
         if let Some(path) = dialog.save_file() {
             self.create.output = path.display().to_string();
+            self.create.custom_output = true;
         }
     }
 
@@ -928,12 +1185,10 @@ impl CraftPackApp {
         }
 
         let output = self.create.output.trim().to_owned();
-        if output.is_empty() {
-            self.create.status =
-                CreateStatus::Failed("Choose where to save the archive.".to_owned());
+        if let Some(reason) = self.create.output_error() {
+            self.create.status = CreateStatus::Failed(reason);
             return;
         }
-
         let output_path = PathBuf::from(&output);
         if output_path.exists() {
             self.create.status = CreateStatus::Failed(format!(
@@ -944,9 +1199,11 @@ impl CraftPackApp {
 
         let handle = spawn_create(
             output_path.clone(),
-            self.create.format,
+            self.create.compression(),
             self.create.sources.clone(),
-            self.create.level,
+            CreateOptions {
+                password: Arc::new(self.create.secret.clone()),
+            },
         );
 
         self.create.job = Some(handle);
@@ -1006,11 +1263,22 @@ impl CraftPackApp {
                     self.create.progress.directories_added = summary.directories_added;
                     self.create.progress.bytes_written = summary.bytes_written;
                     self.status = create_summary_message(&summary);
+                    let actual = summary
+                        .first_volume
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(self.create.output.trim()));
+                    self.create.output = actual.display().to_string();
                     self.create.status = CreateStatus::Completed(summary);
-                    created_output = Some(PathBuf::from(self.create.output.trim()));
+                    created_output = Some(actual);
                 }
                 CreateEvent::Failed(message) => {
                     terminal = true;
+                    if self.create.cancelling && message.contains("cancelled") {
+                        self.create.cancelling = false;
+                        self.create.status = CreateStatus::Cancelled;
+                        self.status = "Archive creation cancelled.".into();
+                        continue;
+                    }
                     self.create.cancelling = false;
                     self.status = format!("Archive creation failed: {message}");
                     self.create.status = CreateStatus::Failed(message);
@@ -1031,7 +1299,9 @@ impl CraftPackApp {
         if let Some(path) = created_output
             && !path.as_os_str().is_empty()
         {
-            self.begin_load(path);
+            self.create.confirm = Default::default();
+            let key = Arc::new(std::mem::take(&mut self.create.secret));
+            self.begin_load_with_password(path, key);
         }
     }
 
@@ -1045,6 +1315,8 @@ impl CraftPackApp {
             .collapsible(false)
             .resizable(false)
             .default_width(580.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .open(&mut open)
             .show(ctx, |ui| {
                 self.show_create_dialog_contents(ui);
@@ -1052,167 +1324,184 @@ impl CraftPackApp {
 
         // Keep the dialog visible while compression runs so Cancel stays reachable.
         self.create.open = self.create.open && (open || self.create.is_running());
+        if !self.create.open {
+            self.create.secret = Default::default();
+            self.create.confirm = Default::default();
+        }
     }
 
     fn show_create_dialog_contents(&mut self, ui: &mut egui::Ui) {
         ui.set_min_width(560.0);
         let running = self.create.is_running();
 
-        ui.label(
-            RichText::new("Compress files and folders into a new archive.")
-                .size(12.0)
-                .color(Color32::GRAY),
-        );
-        ui.separator();
+        ui.spacing_mut().item_spacing.y = 7.0;
+        if matches!(self.create.status, CreateStatus::Completed(_)) {
+            self.show_create_status(ui);
+            ui.add(egui::Label::new(&self.create.output).truncate())
+                .on_hover_text(&self.create.output);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Create another").clicked() {
+                    self.create = CreateDialog {
+                        open: true,
+                        ..Default::default()
+                    };
+                }
+                if ui.button("Done").clicked() {
+                    self.create.open = false;
+                }
+            });
+            return;
+        }
 
         let previous_format = self.create.format;
         ui.add_enabled_ui(!running, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Format:");
-                egui::ComboBox::from_id_salt("create-format")
-                    .selected_text(self.create.format.label())
-                    .width(175.0)
-                    .show_ui(ui, |ui| {
-                        for format in CreateFormat::ALL {
-                            ui.selectable_value(&mut self.create.format, format, format.label());
-                        }
-                    });
-                ui.add_space(8.0);
-                ui.label("Level:");
-                ui.add(egui::Slider::new(&mut self.create.level, 1..=9));
-            });
+            let old = (self.create.method, self.create.level);
+            self.create.show_compression(ui);
+            if previous_format != self.create.format
+                || old != (self.create.method, self.create.level)
+            {
+                self.create.status = CreateStatus::Configuring;
+            }
             if self.create.format != previous_format {
                 self.update_create_extension();
             }
 
             ui.horizontal(|ui| {
                 ui.label("Save as:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.create.output)
-                        .desired_width(370.0)
-                        .hint_text("Choose the archive file to create"),
-                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.create.output)
+                            .desired_width(370.0)
+                            .hint_text("Choose the archive file to create"),
+                    )
+                    .changed()
+                {
+                    self.create.custom_output = !self.create.output.trim().is_empty();
+                    self.create.status = CreateStatus::Configuring;
+                }
                 if ui.button("Browse...").clicked() {
                     self.browse_create_output();
+                    self.create.status = CreateStatus::Configuring;
                 }
             });
 
-            ui.add_space(4.0);
-            ui.label(RichText::new("Files and folders to compress:").size(12.0));
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong(format!("Sources ({})", self.create.sources.len()));
+                if ui.button("Add Files…").clicked() {
+                    self.add_create_files();
+                }
+                if ui.button("Add Folder…").clicked() {
+                    self.add_create_folder();
+                }
+                if !self.create.sources.is_empty() && ui.button("Clear").clicked() {
+                    self.create.sources.clear();
+                    self.refresh_create_output();
+                }
+            });
             egui::ScrollArea::vertical()
-                .max_height(130.0)
+                .max_height(84.0)
                 .show(ui, |ui| {
-                    if self.create.sources.is_empty() {
-                        ui.label(
-                            RichText::new("No sources yet. Add files or a folder below.")
-                                .size(12.0)
-                                .color(Color32::GRAY),
-                        );
-                        return;
-                    }
-
                     let mut remove = None;
                     for (index, source) in self.create.sources.iter().enumerate() {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(source.display().to_string())
-                                    .size(12.0)
-                                    .color(METADATA_TEXT_COLOR),
-                            );
                             if ui.small_button("Remove").clicked() {
                                 remove = Some(index);
                             }
+                            let path = source.display().to_string();
+                            ui.add(egui::Label::new(&path).truncate())
+                                .on_hover_text(path);
                         });
                     }
                     if let Some(index) = remove {
                         self.create.sources.remove(index);
+                        self.refresh_create_output();
                     }
                 });
-
-            ui.horizontal(|ui| {
-                if ui.button("Add Files...").clicked() {
-                    self.add_create_files();
-                }
-                if ui.button("Add Folder...").clicked() {
-                    self.add_create_folder();
-                }
-                if !self.create.sources.is_empty() && ui.button("Clear Sources").clicked() {
-                    self.create.sources.clear();
-                }
-            });
         });
-
         ui.separator();
+        if running {
+            let progress = &self.create.progress;
+            ui.add(
+                egui::ProgressBar::new(progress.fraction())
+                    .show_percentage()
+                    .animate(running),
+            );
 
-        let progress = &self.create.progress;
-        ui.add(
-            egui::ProgressBar::new(progress.fraction())
-                .show_percentage()
-                .animate(running),
-        );
-
-        let current_file = if progress.current_file.is_empty() {
-            "—"
-        } else {
-            progress.current_file.as_str()
-        };
-        ui.add(
-            egui::Label::new(RichText::new(format!("Current file: {current_file}")).size(12.0))
-                .truncate(),
-        );
-        ui.label(
-            RichText::new(format!(
-                "Compressed {} of {} files — {} folder(s) — {} of {}",
-                progress.processed_files,
-                progress.total_files,
-                progress.directories_added,
-                format_bytes(progress.bytes_written),
-                format_bytes(progress.total_bytes)
-            ))
-            .size(12.0)
-            .color(METADATA_TEXT_COLOR),
-        );
-
-        ui.add_space(4.0);
-        self.show_create_status(ui);
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            let can_start = !running
-                && !self.create.sources.is_empty()
-                && !self.create.output.trim().is_empty();
-            if ui
-                .add_enabled(can_start, egui::Button::new("Compress"))
-                .clicked()
-            {
-                self.start_creation();
-            }
-
-            let can_cancel = running && !self.create.cancelling;
-            if ui
-                .add_enabled(can_cancel, egui::Button::new("Cancel"))
-                .clicked()
-            {
-                if let Some(job) = &self.create.job {
-                    job.cancel();
+            let current_file = if progress.current_file.is_empty() {
+                "—"
+            } else {
+                progress.current_file.as_str()
+            };
+            ui.add(
+                egui::Label::new(RichText::new(format!("Current file: {current_file}")).size(12.0))
+                    .truncate(),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Compressed {} of {} files — {} folder(s) — {} of {}",
+                    progress.processed_files,
+                    progress.total_files,
+                    progress.directories_added,
+                    format_bytes(progress.bytes_written),
+                    format_bytes(progress.total_bytes)
+                ))
+                .size(12.0)
+                .color(METADATA_TEXT_COLOR),
+            );
+        }
+        let error = self.create.output_error();
+        if running
+            || matches!(
+                self.create.status,
+                CreateStatus::Failed(_) | CreateStatus::Cancelled
+            )
+        {
+            self.show_create_status(ui);
+        } else if self.create.sources.is_empty() {
+            ui.weak("Add a file or folder to begin.");
+        } else if let Some(reason) = &error {
+            ui.colored_label(Color32::LIGHT_RED, reason);
+        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 28.),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if running {
+                    if ui
+                        .add_enabled(!self.create.cancelling, egui::Button::new("Cancel"))
+                        .clicked()
+                    {
+                        if let Some(job) = &self.create.job {
+                            job.cancel();
+                        }
+                        self.create.cancelling = true;
+                    }
+                } else {
+                    let can_start = !self.create.sources.is_empty()
+                        && error.is_none()
+                        && self.pending_load.is_none();
+                    let mut button = egui::Button::new("Compress");
+                    if can_start {
+                        button = button.fill(Color32::from_rgb(0, 105, 180));
+                    }
+                    if ui.add_enabled(can_start, button).clicked() {
+                        self.start_creation();
+                    }
+                    if ui.button("Close").clicked() {
+                        self.create.open = false;
+                    }
                 }
-                self.create.cancelling = true;
-            }
-
-            if ui
-                .add_enabled(!running, egui::Button::new("Close"))
-                .clicked()
-            {
-                self.create.open = false;
-                self.create.cancelling = false;
-                self.create.status = CreateStatus::Configuring;
-                self.create.progress = CreateProgress::default();
-            }
-        });
+            },
+        );
     }
 
     fn show_create_status(&self, ui: &mut egui::Ui) {
         match &self.create.status {
+            CreateStatus::Cancelled => {
+                ui.label("Compression cancelled. You can change the settings or retry.");
+            }
             CreateStatus::Configuring => {
                 ui.label(
                     RichText::new("Choose sources, a format and a destination.")
@@ -1279,6 +1568,8 @@ impl CraftPackApp {
 
         let mut open = true;
         egui::Window::new("Test Archive")
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .collapsible(false)
             .resizable(false)
             .default_width(520.0)
@@ -1305,36 +1596,38 @@ impl CraftPackApp {
 
         ui.separator();
 
-        let progress = &self.test.progress;
-        ui.add(
-            egui::ProgressBar::new(progress.fraction())
-                .show_percentage()
-                .animate(running),
-        );
+        {
+            let progress = &self.test.progress;
+            ui.add(
+                egui::ProgressBar::new(progress.fraction())
+                    .show_percentage()
+                    .animate(running),
+            );
 
-        let current_file = if progress.current_file.is_empty() {
-            "—"
-        } else {
-            progress.current_file.as_str()
-        };
-        ui.add(
-            egui::Label::new(RichText::new(format!("Current file: {current_file}")).size(12.0))
-                .truncate(),
-        );
-        ui.label(
-            RichText::new(format!(
-                "Checked {} of {} files — {} folder(s) skipped — {} of {}",
-                progress.files_checked,
-                progress.total_files,
-                progress.directories_skipped,
-                format_bytes(progress.bytes_processed),
-                format_bytes(progress.total_bytes)
-            ))
-            .size(12.0)
-            .color(METADATA_TEXT_COLOR),
-        );
+            let current_file = if progress.current_file.is_empty() {
+                "—"
+            } else {
+                progress.current_file.as_str()
+            };
+            ui.add(
+                egui::Label::new(RichText::new(format!("Current file: {current_file}")).size(12.0))
+                    .truncate(),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Checked {} of {} files — {} folder(s) skipped — {} of {}",
+                    progress.files_checked,
+                    progress.total_files,
+                    progress.directories_skipped,
+                    format_bytes(progress.bytes_processed),
+                    format_bytes(progress.total_bytes)
+                ))
+                .size(12.0)
+                .color(METADATA_TEXT_COLOR),
+            );
 
-        ui.add_space(4.0);
+            ui.add_space(4.0);
+        }
         self.show_test_status(ui);
 
         ui.separator();
@@ -1422,7 +1715,14 @@ impl CraftPackApp {
         }
 
         let mut open = true;
-        egui::Window::new("Extract Archive")
+        let title = if self.extraction.decrypt_mode {
+            "Decrypt File"
+        } else {
+            "Extract Archive"
+        };
+        egui::Window::new(title)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .collapsible(false)
             .resizable(false)
             .default_width(560.0)
@@ -1477,6 +1777,48 @@ impl CraftPackApp {
                     );
                 });
             });
+
+            if let Some(archive) = &self.archive_path {
+                let folder_name = archive_folder_name(archive);
+                ui.checkbox(
+                    &mut self.extraction.extract_into_folder,
+                    format!("Extract into folder ({folder_name}/)"),
+                );
+                if self.extraction.extract_into_folder
+                    && !self.extraction.destination.trim().is_empty()
+                {
+                    let resolved = resolved_extraction_destination(
+                        archive,
+                        Path::new(self.extraction.destination.trim()),
+                        true,
+                    );
+                    ui.label(
+                        RichText::new(format!("Target: {}", resolved.display()))
+                            .size(11.0)
+                            .color(METADATA_TEXT_COLOR),
+                    );
+                }
+            }
+            ui.checkbox(
+                &mut self.extraction.overwrite_existing,
+                "Overwrite existing files",
+            );
+
+            let has_encrypted = self.entries.iter().any(|entry| entry.encrypted);
+            if self.extraction.decrypt_mode || has_encrypted {
+                ui.horizontal(|ui| {
+                    ui.label("Password:");
+                    password_field(
+                        ui,
+                        &mut self.extraction.password,
+                        if self.extraction.decrypt_mode {
+                            "Required"
+                        } else {
+                            "Optional"
+                        },
+                    );
+                });
+            }
         });
 
         if self.extraction.scope == ExtractionScope::Selected && self.selected_names.is_empty() {
@@ -1488,7 +1830,7 @@ impl CraftPackApp {
         }
         ui.label(
             RichText::new(
-                "Selecting a folder includes its nested files and folders. Existing files are never overwritten. Symbolic links and encrypted entries are skipped.",
+                "Selecting a folder includes its nested files and folders. Existing files are never overwritten. Encrypted entries are decrypted when a password is provided.",
             )
             .size(11.0)
             .color(Color32::GRAY),
@@ -1497,40 +1839,42 @@ impl CraftPackApp {
         ui.separator();
 
         let progress = &self.extraction.progress;
-        let fraction = if progress.total_files > 0 {
-            (progress.processed_files as f32 / progress.total_files as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        ui.add(
-            egui::ProgressBar::new(fraction)
-                .show_percentage()
-                .animate(running),
-        );
+        {
+            let fraction = if progress.total_files > 0 {
+                (progress.processed_files as f32 / progress.total_files as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            ui.add(
+                egui::ProgressBar::new(fraction)
+                    .show_percentage()
+                    .animate(running),
+            );
 
-        let current_file = if progress.current_file.is_empty() {
-            "—"
-        } else {
-            progress.current_file.as_str()
-        };
-        ui.add(
-            egui::Label::new(RichText::new(format!("Current file: {current_file}")).size(12.0))
-                .truncate(),
-        );
-        ui.label(
-            RichText::new(format!(
-                "Extracted {} of {} files — {} processed — {} of {}",
-                progress.extracted_files,
-                progress.total_files,
-                progress.processed_files,
-                format_bytes(progress.bytes_written),
-                format_bytes(progress.total_bytes)
-            ))
-            .size(12.0)
-            .color(METADATA_TEXT_COLOR),
-        );
+            let current_file = if progress.current_file.is_empty() {
+                "—"
+            } else {
+                progress.current_file.as_str()
+            };
+            ui.add(
+                egui::Label::new(RichText::new(format!("Current file: {current_file}")).size(12.0))
+                    .truncate(),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Saved {} of {} files — {} processed — {} of {}",
+                    progress.extracted_files,
+                    progress.total_files,
+                    progress.processed_files,
+                    format_bytes(progress.bytes_written),
+                    format_bytes(progress.total_bytes)
+                ))
+                .size(12.0)
+                .color(METADATA_TEXT_COLOR),
+            );
 
-        ui.add_space(4.0);
+            ui.add_space(4.0);
+        }
         self.show_extraction_status(ui);
 
         ui.separator();
@@ -1538,10 +1882,16 @@ impl CraftPackApp {
             let can_start = !running
                 && !self.test.is_running()
                 && !self.extraction.destination.trim().is_empty()
+                && (!self.extraction.decrypt_mode || !self.extraction.password.is_empty())
                 && (self.extraction.scope == ExtractionScope::All
                     || !self.selected_names.is_empty());
+            let action_label = if self.extraction.decrypt_mode {
+                "Decrypt"
+            } else {
+                "Extract"
+            };
             if ui
-                .add_enabled(can_start, egui::Button::new("Extract"))
+                .add_enabled(can_start, egui::Button::new(action_label))
                 .clicked()
             {
                 self.start_extraction();
@@ -1563,6 +1913,8 @@ impl CraftPackApp {
                 .clicked()
             {
                 self.extraction.open = false;
+                self.extraction.decrypt_mode = false;
+                self.extraction.password = zeroize::Zeroizing::new(String::new());
                 self.extraction.cancelling = false;
                 self.extraction.status = ExtractionStatus::Configuring;
                 self.extraction.progress = ExtractionProgress::default();
@@ -1633,18 +1985,6 @@ impl CraftPackApp {
         }
     }
 
-    fn add_files(&mut self) {
-        if self.archive_path.is_none() {
-            self.status = "Open an archive before adding files.".to_owned();
-            return;
-        }
-
-        // Adding files would modify the archive, which is deliberately not
-        // implemented yet. Report that honestly instead of opening a file
-        // picker and implying the operation succeeded.
-        self.status = "Adding files is not implemented yet.".to_owned();
-    }
-
     fn show_archive_info(&mut self) {
         let Some(path) = self.archive_path.as_ref() else {
             self.status = "Open an archive first.".to_owned();
@@ -1674,13 +2014,21 @@ impl CraftPackApp {
         );
     }
 
+    fn visible_listing(&self) -> (Vec<ArchiveEntry>, Vec<usize>) {
+        let entries = if self.search.trim().is_empty() {
+            entries_at_level(&self.entries, &self.browsing.current_dir_prefix())
+        } else {
+            search_entries(&self.entries, &self.search)
+        };
+        let visible = visible_entry_indices(&entries, "", self.show_hidden_system_files);
+        (entries, visible)
+    }
+
     fn select_all_visible(&mut self) {
-        let query = self.search.trim().to_lowercase();
-        let names: Vec<String> = self
-            .entries
-            .iter()
-            .filter(|entry| query.is_empty() || entry.name.to_lowercase().contains(&query))
-            .map(|entry| entry.name.clone())
+        let (entries, visible) = self.visible_listing();
+        let names: Vec<_> = visible
+            .into_iter()
+            .map(|i| entries[i].name.clone())
             .collect();
 
         self.selection_anchor = names.first().cloned();
@@ -1704,14 +2052,6 @@ impl CraftPackApp {
                     ui.close();
                     self.open_archive();
                 }
-                if ui
-                    .add_enabled(has_archive, egui::Button::new("Add Files..."))
-                    .on_disabled_hover_text("Open an archive first.")
-                    .clicked()
-                {
-                    ui.close();
-                    self.add_files();
-                }
                 ui.separator();
                 if ui
                     .add_enabled(has_archive, egui::Button::new("Close Archive"))
@@ -1729,9 +2069,6 @@ impl CraftPackApp {
                     ui.close();
                     self.select_all_visible();
                 }
-                ui.add_enabled(false, egui::Button::new("Copy"));
-                ui.add_enabled(false, egui::Button::new("Rename"));
-                ui.add_enabled(false, egui::Button::new("Delete"));
             });
             ui.menu_button("View", |ui| {
                 if ui
@@ -1754,9 +2091,6 @@ impl CraftPackApp {
                 {
                     ui.close();
                 }
-                ui.separator();
-                ui.label("Details view");
-                ui.label("Sort by name — default");
             });
             ui.menu_button("Archive", |ui| {
                 if ui
@@ -1785,7 +2119,7 @@ impl CraftPackApp {
                 }
             });
             ui.menu_button("Help", |ui| {
-                ui.label("CraftPack 0.1.0 Preview");
+                ui.label(concat!("CraftPack ", env!("CARGO_PKG_VERSION"), " Preview"));
                 ui.label("Rust archive manager");
             });
         });
@@ -1812,24 +2146,15 @@ impl CraftPackApp {
 
     fn show_toolbar(&mut self, ui: &mut egui::Ui) {
         let has_archive = self.archive_path.is_some();
-        let add_hint = if has_archive {
-            "Not implemented yet."
-        } else {
-            "Open an archive first."
-        };
-
         ui.horizontal(|ui| {
             if Self::toolbar_button(
                 ui,
                 "⊕",
                 "Compress",
                 true,
-                Some("Create a ZIP or TAR archive from files and folders."),
+                Some("Create a ZIP, 7Z or TAR archive from files and folders."),
             ) {
                 self.open_create_dialog();
-            }
-            if Self::toolbar_button(ui, "+", "Add", has_archive, Some(add_hint)) {
-                self.add_files();
             }
             if Self::toolbar_button(
                 ui,
@@ -1849,12 +2174,6 @@ impl CraftPackApp {
             ) {
                 self.open_test_dialog();
             }
-            if Self::toolbar_button(ui, "▣", "View", has_archive, Some("Not implemented yet.")) {
-                self.status = "File preview is not implemented yet.".to_owned();
-            }
-            if Self::toolbar_button(ui, "×", "Delete", has_archive, Some("Not implemented yet.")) {
-                self.status = "Entry deletion is not implemented yet.".to_owned();
-            }
             if Self::toolbar_button(ui, "ⓘ", "Info", has_archive, None) {
                 self.show_archive_info();
             }
@@ -1864,6 +2183,15 @@ impl CraftPackApp {
                 .clicked()
             {
                 self.open_archive();
+            }
+            if self.pending_load.is_some() {
+                ui.spinner();
+                if ui.button("Cancel opening").clicked()
+                    && let Some(p) = self.pending_load.take()
+                {
+                    p.cancel.store(true, Ordering::Relaxed);
+                    self.status = "Opening cancelled.".into();
+                }
             }
         });
     }
@@ -1990,38 +2318,57 @@ impl CraftPackApp {
     }
 
     fn show_file_list(&mut self, ui: &mut egui::Ui) {
+        if self.archive_path.is_none() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(((ui.available_height() - 204.0) * 0.42).max(0.0));
+                if self.pending_load.is_some() {
+                    ui.spinner();
+                    ui.label("Opening archive…");
+                    return;
+                }
+                let logo = self.logo.get_or_insert_with(|| {
+                    let icon = app_icon();
+                    let size = [icon.width as usize, icon.height as usize];
+                    let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
+                    ui.ctx()
+                        .load_texture("CraftPack logo", image, egui::TextureOptions::LINEAR)
+                });
+                ui.image((logo.id(), egui::vec2(96.0, 96.0)));
+                ui.heading("CraftPack");
+                ui.add_space(6.0);
+                ui.label("Create an archive or open one to browse, test and extract files.");
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let button = egui::vec2(126.0, 34.0);
+                    let gap = ui.spacing().item_spacing.x;
+                    ui.add_space((ui.available_width() - 2.0 * button.x - gap) / 2.0);
+                    if ui
+                        .add_sized(
+                            button,
+                            egui::Button::new("New archive").fill(Color32::from_rgb(0, 105, 180)),
+                        )
+                        .clicked()
+                    {
+                        self.open_create_dialog();
+                    }
+                    if ui
+                        .add_sized(button, egui::Button::new("Open archive"))
+                        .clicked()
+                    {
+                        self.open_archive();
+                    }
+                });
+            });
+            return;
+        }
         self.show_file_header(ui);
 
-        let browsing_prefix = self.browsing.current_dir_prefix();
-        let query = self.search.trim().to_owned();
-        let searching = !query.is_empty();
-
-        // Without a query, browse one directory level at a time. With a query,
-        // search the whole archive so nested matches remain discoverable.
-        let level_entries = if searching {
-            search_entries(&self.entries, &query)
-        } else {
-            entries_at_level(&self.entries, &browsing_prefix)
-        };
-        let visible_indices =
-            visible_entry_indices(&level_entries, &self.search, self.show_hidden_system_files);
+        let searching = !self.search.trim().is_empty();
+        let (level_entries, visible_indices) = self.visible_listing();
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if self.archive_path.is_none() {
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("No archive opened").color(Color32::GRAY));
-                    ui.label(
-                        RichText::new(
-                            "Choose File → Open Archive, or File → New Archive to compress files and folders.",
-                        )
-                        .size(12.0)
-                        .color(Color32::GRAY),
-                    );
-                    return;
-                }
-
                 if visible_indices.is_empty() {
                     ui.add_space(12.0);
                     ui.label(RichText::new("No matching entries").color(Color32::GRAY));
@@ -2032,6 +2379,8 @@ impl CraftPackApp {
                 let modifiers = ui.input(|input| input.modifiers);
                 let mut clicked_index = None;
                 let mut open_directory = None;
+                let mut open_decrypt = false;
+                let mut open_extract_selected = false;
 
                 for &entry_index in &visible_indices {
                     let entry = &level_entries[entry_index];
@@ -2057,7 +2406,8 @@ impl CraftPackApp {
                     row_ui.spacing_mut().item_spacing.x = ui.spacing().item_spacing.x;
 
                     let icon = if entry.is_dir { "📁" } else { "📄" };
-                    let display_name = format!("{icon}  {}", entry.name);
+                    let lock = if entry.encrypted { " 🔒" } else { "" };
+                    let display_name = format!("{icon}  {}{lock}", entry.name);
                     let name_color = if selected {
                         Color32::from_rgb(235, 239, 244)
                     } else {
@@ -2105,7 +2455,43 @@ impl CraftPackApp {
                         }
                     } else if response.clicked() {
                         clicked_index = Some(entry_index);
+                    } else if response.secondary_clicked() && !selected {
+                        self.selected_names.clear();
+                        self.selected_names.insert(entry.name.clone());
+                        self.selection_anchor = Some(entry.name.clone());
                     }
+
+                    let can_decrypt = matches!(
+                        self.archive_format,
+                        Some(ArchiveFormat::Zip | ArchiveFormat::SevenZ)
+                    );
+                    let decrypt_label = if entry.encrypted {
+                        "Decrypt..."
+                    } else {
+                        "Decrypt with Password..."
+                    };
+                    response.context_menu(|ui| {
+                        if entry.is_dir {
+                            if ui.button("Open Folder").clicked() {
+                                open_directory = Some(normalize_entry_path(&entry.name));
+                                ui.close();
+                            }
+                        } else if searching && ui.button("Reveal in Folder").clicked() {
+                            open_directory = Some(entry_directory(&entry.name));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(can_decrypt, egui::Button::new(decrypt_label))
+                            .clicked()
+                        {
+                            open_decrypt = true;
+                            ui.close();
+                        }
+                        if ui.button("Extract Selected...").clicked() {
+                            open_extract_selected = true;
+                            ui.close();
+                        }
+                    });
                 }
 
                 if let Some(entry_index) = clicked_index {
@@ -2117,6 +2503,12 @@ impl CraftPackApp {
                         entry_index,
                         modifiers,
                     );
+                }
+
+                if open_decrypt {
+                    self.open_decrypt_dialog();
+                } else if open_extract_selected {
+                    self.open_extraction_dialog();
                 }
 
                 if let Some(directory) = open_directory {
@@ -2483,6 +2875,7 @@ fn entries_at_level(entries: &[ArchiveEntry], browsing_prefix: &str) -> Vec<Arch
             size: 0,
             compressed_size: 0,
             is_dir: true,
+            encrypted: false,
         });
     }
 
@@ -2504,14 +2897,13 @@ fn search_entries(entries: &[ArchiveEntry], query: &str) -> Vec<ArchiveEntry> {
         .collect()
 }
 
-fn default_extraction_destination(archive: &Path) -> PathBuf {
-    let parent = archive.parent().unwrap_or_else(|| Path::new("."));
+fn archive_folder_name(archive: &Path) -> String {
     let file_name = archive
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let stem = ArchiveFormat::from_path(archive)
+    ArchiveFormat::from_path(archive)
         .and_then(|format| {
             file_name
                 .strip_suffix(&format!(".{}", format.extension()))
@@ -2523,14 +2915,35 @@ fn default_extraction_destination(archive: &Path) -> PathBuf {
                 .map(|name| name.to_string_lossy().into_owned())
         })
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "Extracted".to_owned());
+        .unwrap_or_else(|| "Extracted".to_owned())
+}
 
-    parent.join(stem)
+fn default_extraction_base(archive: &Path) -> PathBuf {
+    archive
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+fn resolved_extraction_destination(archive: &Path, base: &Path, into_folder: bool) -> PathBuf {
+    if !into_folder {
+        return base.to_path_buf();
+    }
+    let folder = archive_folder_name(archive);
+    if base.file_name().is_some_and(|name| name == folder.as_str()) {
+        base.to_path_buf()
+    } else {
+        base.join(folder)
+    }
 }
 
 fn create_summary_message(summary: &CreateSummary) -> String {
     let mut message = format!("Created archive with {} file(s)", summary.files_added);
 
+    if summary.volume_count > 1 {
+        message.push_str(&format!(" · {} volumes", summary.volume_count));
+    }
     if summary.directories_added > 0 {
         message.push_str(&format!(", {} folder(s)", summary.directories_added));
     }
@@ -2545,8 +2958,20 @@ fn create_summary_message(summary: &CreateSummary) -> String {
             }
         ));
     }
+    message.push_str(&format!(
+        " — {} input → {} archive",
+        format_bytes(summary.bytes_written),
+        format_bytes(summary.archive_bytes)
+    ));
     if summary.bytes_written > 0 {
-        message.push_str(&format!(" — {}", format_bytes(summary.bytes_written)));
+        let savings = 100.0 * (1.0 - summary.archive_bytes as f64 / summary.bytes_written as f64);
+        if savings < 0.0 {
+            message.push_str(&format!(" ({:.1}% larger)", -savings));
+        } else if savings >= 99.95 && summary.archive_bytes > 0 {
+            message.push_str(" (>99.9% saved)");
+        } else {
+            message.push_str(&format!(" ({savings:.1}% saved)"));
+        }
     }
 
     message
@@ -2634,27 +3059,229 @@ impl eframe::App for CraftPackApp {
         self.poll_archive_test(ui.ctx());
         self.poll_creation(ui.ctx());
 
+        // Keep worker-owned staging guards alive until normal close cleanup
+        // finishes. Never block the UI thread waiting on a subprocess.
+        let busy = self.create.is_running()
+            || self.extraction.is_running()
+            || self.test.is_running()
+            || self.pending_load.is_some();
+        if busy && ui.input(|i| i.viewport().close_requested()) {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.closing = true;
+        }
+        if self.closing {
+            if !busy {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            if let Some(job) = &self.create.job {
+                job.cancel();
+            }
+            if let Some(job) = &self.extraction.job {
+                job.cancel();
+            }
+            if let Some(job) = &self.test.job {
+                job.cancel();
+            }
+            if let Some(job) = &self.pending_load {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            ui.spinner();
+            ui.label("Stopping archive operations…");
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+
+        let dropped_paths: Vec<PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        if !dropped_paths.is_empty() {
+            if self.create.open && !self.create.is_running() {
+                for path in dropped_paths {
+                    if !self.create.sources.contains(&path) {
+                        self.create.sources.push(path);
+                    }
+                }
+                self.refresh_create_output();
+            } else if !self.create.open
+                && !busy
+                && self.unlock.unlock.is_none()
+                && let Some(path) = dropped_paths.into_iter().next()
+                && path.is_file()
+            {
+                self.begin_load(path);
+            }
+        }
+
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.create.open || self.unlock.unlock.is_some() {
+                ui.disable();
+            }
             self.show_menu_bar(ui);
             ui.separator();
             self.show_toolbar(ui);
             ui.separator();
-            self.show_address_bar(ui);
-            ui.separator();
-            self.show_file_list(ui);
+            if self.archive_path.is_some() {
+                self.show_address_bar(ui);
+                ui.separator();
+            }
+            let size = egui::vec2(
+                ui.available_width(),
+                (ui.available_height() - 44.0).max(0.0),
+            );
+            ui.allocate_ui(size, |ui| {
+                ui.set_min_height(size.y);
+                self.show_file_list(ui);
+            });
             ui.separator();
             self.show_status_bar(ui);
         });
 
-        self.show_extraction_dialog(ui.ctx());
-        self.show_test_dialog(ui.ctx());
-        self.show_create_dialog(ui.ctx());
+        if self.unlock.unlock.is_none() {
+            self.show_extraction_dialog(ui.ctx());
+            self.show_test_dialog(ui.ctx());
+            self.show_create_dialog(ui.ctx());
+        }
+        self.show_unlock_dialog(ui.ctx());
+    }
+}
+
+impl CraftPackApp {
+    fn show_unlock_dialog(&mut self, ctx: &egui::Context) {
+        if self.unlock.unlock.is_none() {
+            return;
+        }
+        egui::Window::new("Unlock Archive")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Enter the archive password. It stays in memory until you close the archive.",
+                );
+                if !self.unlock.message.is_empty() {
+                    ui.colored_label(Color32::LIGHT_RED, &self.unlock.message);
+                }
+                let field = password_field(ui, &mut self.unlock.secret, "Password");
+                ui.horizontal(|ui| {
+                    let has_password = !self.unlock.secret.is_empty();
+                    let submit = ui
+                        .add_enabled(has_password, egui::Button::new("Unlock"))
+                        .clicked();
+                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if has_password
+                        && (submit || enter)
+                        && let Some(path) = self.unlock.unlock.take()
+                    {
+                        let password = Arc::new(std::mem::take(&mut self.unlock.secret));
+                        self.begin_load_with_password(path, password);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.unlock.unlock = None;
+                        self.unlock.secret = Default::default();
+                        self.status = "Opening cancelled.".into();
+                    }
+                });
+            });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_app_icon_has_expected_size_and_alpha() {
+        let icon = app_icon();
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert_eq!(icon.rgba[3], 0);
+        assert!(icon.rgba[(128 * 256 + 128) * 4 + 3] >= 250);
+    }
+
+    #[test]
+    fn creation_names_follow_sources_until_edited() {
+        let mut app = CraftPackApp::empty();
+        app.create.sources = vec!["inputs/one.txt".into(), "inputs/two.txt".into()];
+        app.refresh_create_output();
+        assert_eq!(Path::new(&app.create.output), Path::new("inputs/one.zip"));
+        app.create.sources.remove(0);
+        app.refresh_create_output();
+        assert_eq!(Path::new(&app.create.output), Path::new("inputs/two.zip"));
+        app.create.sources.clear();
+        app.refresh_create_output();
+        assert!(app.create.output.is_empty());
+        app.create.output = "custom.TAR.GZ".into();
+        app.create.custom_output = true;
+        app.refresh_create_output();
+        assert_eq!(app.create.output, "custom.TAR.GZ");
+        app.update_create_extension();
+        assert_eq!(app.create.output, "custom.zip");
+    }
+
+    #[test]
+    fn creation_blocks_false_extensions_and_resets_after_success() {
+        let mut app = CraftPackApp::empty();
+        for name in ["sample.7z", "sample.tar.gz", "sample", ""] {
+            app.create.output = name.into();
+            assert!(app.create.output_error().is_some());
+        }
+        app.create.output = "sample.ZIP".into();
+        assert!(app.create.output_error().is_none());
+        app.create.status = CreateStatus::Completed(CreateSummary::default());
+        app.open_create_dialog();
+        assert!(app.create.output.is_empty());
+    }
+
+    #[test]
+    fn resolved_extraction_destination_creates_archive_folder() {
+        let archive = Path::new("/tmp/downloads/bundle.tar.gz");
+        let base = Path::new("/tmp/downloads");
+        assert_eq!(
+            resolved_extraction_destination(archive, base, true),
+            PathBuf::from("/tmp/downloads/bundle")
+        );
+        assert_eq!(
+            resolved_extraction_destination(archive, Path::new("/tmp/downloads/bundle"), true),
+            PathBuf::from("/tmp/downloads/bundle")
+        );
+        assert_eq!(
+            resolved_extraction_destination(archive, base, false),
+            PathBuf::from("/tmp/downloads")
+        );
+    }
+
+    #[test]
+    fn select_all_respects_folder_search_and_hidden_filter() {
+        let mut app = CraftPackApp::empty();
+        app.entries = entries();
+        app.entries[0].name = "sub/alpha.txt".into();
+        app.entries[1].name = "sub/.DS_Store".into();
+        app.browsing.navigate_to("sub/".into());
+        app.select_all_visible();
+        assert_eq!(app.selected_names, HashSet::from(["sub/alpha.txt".into()]));
+        app.search = "charlie".into();
+        app.select_all_visible();
+        assert_eq!(app.selected_names, HashSet::from(["charlie.txt".into()]));
+    }
+
+    #[test]
+    fn creation_summary_handles_savings_growth_and_empty_input() {
+        let mut summary = CreateSummary {
+            archive_bytes: 50,
+            ..Default::default()
+        };
+        assert!(!create_summary_message(&summary).contains('%'));
+        summary.bytes_written = 100;
+        assert!(create_summary_message(&summary).contains("50.0% saved"));
+        summary.bytes_written = 25;
+        assert!(create_summary_message(&summary).contains("100.0% larger"));
+    }
 
     fn entries() -> Vec<ArchiveEntry> {
         ["alpha.txt", "bravo.txt", "charlie.txt", "delta.txt"]
@@ -2664,6 +3291,7 @@ mod tests {
                 size: 10,
                 compressed_size: 5,
                 is_dir: false,
+                encrypted: false,
             })
             .collect()
     }
@@ -2676,6 +3304,7 @@ mod tests {
                 size: 1,
                 compressed_size: 1,
                 is_dir: (*name).ends_with('/'),
+                encrypted: false,
             })
             .collect()
     }

@@ -1,3 +1,4 @@
+mod rar;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -203,6 +204,15 @@ pub fn extract_with_password(
         .map_err(|error| ExtractionError::Archive(error.to_string()))?;
 
     match format {
+        ArchiveFormat::Rar => rar::extract(
+            archive_path,
+            password,
+            destination,
+            selection,
+            limits,
+            cancel,
+            emit,
+        ),
         ArchiveFormat::SevenZ => extract_7z_archive(
             archive_path,
             password,
@@ -811,14 +821,14 @@ fn extract_tar_archive(
     let mut processed_files = 0_usize;
     let mut extracted_files = 0_usize;
 
-    let reader = open_tar_reader(archive_path, format).map_err(tar_archive_error)?;
+    let reader = open_tar_reader(archive_path, format).map_err(archive_error)?;
     let mut archive = tar::Archive::new(reader);
-    let entries = archive.entries().map_err(tar_archive_error)?;
+    let entries = archive.entries().map_err(archive_error)?;
     let mut planned_iter = plan.entries.iter().peekable();
     let mut ordinal = 0_usize;
 
     for entry in entries {
-        let mut entry = entry.map_err(tar_archive_error)?;
+        let mut entry = entry.map_err(archive_error)?;
         let planned = match planned_iter.peek() {
             Some(planned) if planned.ordinal == ordinal => planned_iter.next().unwrap(),
             _ => {
@@ -928,15 +938,15 @@ fn build_tar_selection_matcher(
 
     let mut directory_prefixes = Vec::new();
     let mut seen_prefixes = HashSet::new();
-    let reader = open_tar_reader(archive_path, format).map_err(tar_archive_error)?;
+    let reader = open_tar_reader(archive_path, format).map_err(archive_error)?;
     let mut archive = tar::Archive::new(reader);
-    let entries = archive.entries().map_err(tar_archive_error)?;
+    let entries = archive.entries().map_err(archive_error)?;
 
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
             return Err(ExtractionError::Cancelled);
         }
-        let entry = entry.map_err(tar_archive_error)?;
+        let entry = entry.map_err(archive_error)?;
         if !entry.header().entry_type().is_dir() {
             continue;
         }
@@ -998,15 +1008,15 @@ fn plan_tar_entries(
     let mut seen_paths = HashSet::new();
     let mut matched_selection = 0_usize;
 
-    let reader = open_tar_reader(archive_path, format).map_err(tar_archive_error)?;
+    let reader = open_tar_reader(archive_path, format).map_err(archive_error)?;
     let mut archive = tar::Archive::new(reader);
-    let entries = archive.entries().map_err(tar_archive_error)?;
+    let entries = archive.entries().map_err(archive_error)?;
 
     for (ordinal, entry) in entries.enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(ExtractionError::Cancelled);
         }
-        let entry = entry.map_err(tar_archive_error)?;
+        let entry = entry.map_err(archive_error)?;
 
         let entry_type = entry.header().entry_type();
         let is_dir = entry_type.is_dir();
@@ -1162,7 +1172,7 @@ fn extract_tar_file<R: Read>(
     }
 }
 
-fn tar_archive_error(error: impl std::fmt::Display) -> ExtractionError {
+fn archive_error(error: impl std::fmt::Display) -> ExtractionError {
     ExtractionError::Archive(error.to_string())
 }
 
@@ -1842,6 +1852,7 @@ fn push_warning(warnings: &mut Vec<String>, warning: String) {
 
 #[cfg(test)]
 mod tests {
+    mod rar_tests;
     use super::*;
     use std::sync::atomic::AtomicU64;
     use zip::write::SimpleFileOptions;
@@ -2689,7 +2700,7 @@ mod tests {
                     .finish()
                     .unwrap();
             }
-            ArchiveFormat::Zip | ArchiveFormat::SevenZ => unreachable!(),
+            ArchiveFormat::Zip | ArchiveFormat::SevenZ | ArchiveFormat::Rar => unreachable!(),
         }
     }
 

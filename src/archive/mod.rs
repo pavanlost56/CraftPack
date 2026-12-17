@@ -1,3 +1,4 @@
+pub mod rar;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -23,6 +24,7 @@ pub struct ArchiveEntry {
 pub enum ArchiveFormat {
     Zip,
     SevenZ,
+    Rar,
     Tar,
     TarGz,
     TarBz2,
@@ -35,7 +37,7 @@ impl ArchiveFormat {
     /// compound extensions such as `tar.gz` are represented by their final
     /// component (`gz`).
     pub const OPEN_EXTENSIONS: &'static [&'static str] = &[
-        "zip", "7z", "tar", "gz", "tgz", "bz2", "tbz2", "tbz", "xz", "txz", "zst", "tzst",
+        "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "tbz", "xz", "txz", "zst", "tzst",
     ];
 
     /// Best-effort detection from the file name alone.
@@ -54,6 +56,8 @@ impl ArchiveFormat {
             Some(Self::TarZst)
         } else if name.ends_with(".tar") {
             Some(Self::Tar)
+        } else if name.ends_with(".rar") {
+            Some(Self::Rar)
         } else if name.ends_with(".7z") {
             Some(Self::SevenZ)
         } else if name.ends_with(".zip") {
@@ -64,6 +68,9 @@ impl ArchiveFormat {
     }
 
     fn from_magic(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(b"Rar!\x1a\x07\x00") || bytes.starts_with(b"Rar!\x1a\x07\x01\x00") {
+            return Some(Self::Rar);
+        }
         if bytes.starts_with(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) {
             return Some(Self::SevenZ);
         }
@@ -108,7 +115,7 @@ impl ArchiveFormat {
         }
 
         bail!(
-            "Unsupported archive format for {} (supported: ZIP, 7Z, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST)",
+            "Unsupported archive format for {} (supported: ZIP, 7Z, RAR, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST)",
             path.display()
         )
     }
@@ -117,6 +124,7 @@ impl ArchiveFormat {
         match self {
             Self::Zip => "ZIP",
             Self::SevenZ => "7Z",
+            Self::Rar => "RAR",
             Self::Tar => "TAR",
             Self::TarGz => "TAR.GZ",
             Self::TarBz2 => "TAR.BZ2",
@@ -129,6 +137,7 @@ impl ArchiveFormat {
         match self {
             Self::Zip => "zip",
             Self::SevenZ => "7z",
+            Self::Rar => "rar",
             Self::Tar => "tar",
             Self::TarGz => "tar.gz",
             Self::TarBz2 => "tar.bz2",
@@ -149,8 +158,13 @@ pub fn list_with_password(
     password: &str,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Vec<ArchiveEntry>> {
-    let _ = cancel;
     match ArchiveFormat::detect(path)? {
+        ArchiveFormat::Rar => {
+            rar::with_cancel(
+                cancel,
+                |token| Ok(rar::open(path, password, token)?.entries),
+            )
+        }
         ArchiveFormat::SevenZ => list_7z_entries(path, password),
         ArchiveFormat::Zip => list_zip_entries(path),
         format => list_tar_entries(path, format),
@@ -228,6 +242,7 @@ pub fn list_zip_entries(path: &Path) -> Result<Vec<ArchiveEntry>> {
 pub(crate) fn open_tar_reader(path: &Path, format: ArchiveFormat) -> Result<Box<dyn Read>> {
     let file = File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
     let reader: Box<dyn Read> = match format {
+        ArchiveFormat::Rar => bail!("RAR archives are not TAR streams"),
         ArchiveFormat::SevenZ => bail!("7z archives are not TAR streams"),
         ArchiveFormat::Zip => bail!("ZIP archives are not TAR streams"),
         ArchiveFormat::Tar => Box::new(BufReader::new(file)),
@@ -348,7 +363,7 @@ mod tests {
                     .finish()
                     .unwrap();
             }
-            ArchiveFormat::Zip | ArchiveFormat::SevenZ => unreachable!(),
+            ArchiveFormat::Zip | ArchiveFormat::SevenZ | ArchiveFormat::Rar => unreachable!(),
         }
     }
 

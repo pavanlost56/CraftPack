@@ -30,6 +30,15 @@ cat > "$bundle/Info.plist" <<PLIST
 <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleDocumentTypes</key><array><dict>
+<key>CFBundleTypeName</key><string>Archive</string>
+<key>CFBundleTypeRole</key><string>Viewer</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>CFBundleTypeExtensions</key><array>
+<string>zip</string><string>rar</string><string>7z</string><string>tar</string>
+<string>tgz</string><string>tbz</string><string>tbz2</string><string>txz</string><string>tzst</string>
+<string>gz</string><string>bz2</string><string>xz</string><string>zst</string>
+</array></dict></array>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST

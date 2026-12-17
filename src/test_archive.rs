@@ -151,11 +151,73 @@ pub fn test_with_password(
     emit: &mut dyn FnMut(TestEvent),
 ) -> Result<TestSummary, TestError> {
     match ArchiveFormat::detect(archive_path) {
+        Ok(ArchiveFormat::Rar) => test_rar(archive_path, password, cancel, emit),
         Ok(ArchiveFormat::SevenZ) => test_7z_archive(archive_path, password, cancel, emit),
         Ok(ArchiveFormat::Zip) => test_zip_archive(archive_path, password, cancel, emit),
         Ok(format) => test_tar_archive(archive_path, format, cancel, emit),
         Err(error) => Err(TestError::UnsupportedFormat(error.to_string())),
     }
+}
+
+fn test_rar(
+    path: &Path,
+    password: &str,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(TestEvent),
+) -> Result<TestSummary, TestError> {
+    use crate::archive::rar;
+    let result = rar::with_cancel(cancel, |token| {
+        let set = rar::open(path, password, token).map_err(|e| TestError::Malformed {
+            message: e.to_string(),
+        })?;
+        let mut sizes = std::collections::HashMap::new();
+        let mut summary = TestSummary::default();
+        for (key, entry) in set.keys.iter().zip(&set.entries) {
+            if entry.is_dir {
+                summary.directories_skipped += 1;
+                continue;
+            }
+            summary.total_files += 1;
+            summary.total_bytes = summary.total_bytes.saturating_add(entry.size);
+            sizes.insert(key.as_slice(), entry);
+        }
+        emit(TestEvent::Started {
+            total_files: summary.total_files,
+            total_bytes: summary.total_bytes,
+            directories_skipped: summary.directories_skipped,
+        });
+        rars::test_volumes_with_options_and_callback(
+            &set.volumes,
+            rar::options(password, token),
+            |meta| {
+                if let Some(entry) = sizes.get(meta.name_bytes()) {
+                    emit(TestEvent::Progress(TestProgress {
+                        current_file: entry.name.clone(),
+                        files_checked: summary.files_checked,
+                        total_files: summary.total_files,
+                        bytes_processed: summary.bytes_checked,
+                        total_bytes: summary.total_bytes,
+                        directories_skipped: summary.directories_skipped,
+                    }));
+                    summary.files_checked += 1;
+                    summary.bytes_checked = summary.bytes_checked.saturating_add(entry.size);
+                }
+                Ok(())
+            },
+        )
+        .map_err(|e| TestError::Read {
+            entry: "RAR".into(),
+            message: e.to_string(),
+        })?;
+        Ok(summary)
+    });
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(TestSummary {
+            cancelled: true,
+            ..Default::default()
+        });
+    }
+    result
 }
 
 fn test_7z_archive(
@@ -1192,7 +1254,7 @@ mod tests {
                     .finish()
                     .unwrap();
             }
-            ArchiveFormat::Zip | ArchiveFormat::SevenZ => unreachable!(),
+            ArchiveFormat::Zip | ArchiveFormat::SevenZ | ArchiveFormat::Rar => unreachable!(),
         }
     }
 

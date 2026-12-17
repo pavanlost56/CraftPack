@@ -16,6 +16,8 @@ const MAX_WARNINGS: usize = 200;
 
 #[derive(Default)]
 pub struct CreateOptions {
+    pub exclude_metadata: bool,
+    pub verify: bool,
     pub password: crate::archive::ArchivePassword,
 }
 
@@ -311,7 +313,17 @@ pub fn create_with_options(
             "Level {level} is outside {range:?}"
         )));
     }
-    let plan = plan_sources(sources, cancel)?;
+    let mut plan = plan_sources(sources, cancel)?;
+    if options.exclude_metadata {
+        plan.entries
+            .retain(|item| !crate::is_system_metadata_entry(&item.archive_name));
+        plan.total_files = plan
+            .entries
+            .iter()
+            .filter(|item| item.kind == PlannedKind::File)
+            .count();
+        plan.total_bytes = plan.entries.iter().map(|item| item.size).sum();
+    }
     if plan.entries.is_empty() {
         return Err(CreateError::NoSources);
     }
@@ -360,6 +372,14 @@ pub fn create_with_options(
         .map_err(|e| io_error("measure archive", output, e))?
         .len();
 
+    if options.verify {
+        let result =
+            crate::test_archive::test_with_password(output, &options.password, cancel, &mut |_| {})
+                .map_err(|e| CreateError::Archive(format!("Verification failed: {e}")))?;
+        if result.cancelled {
+            return Err(CreateError::Cancelled);
+        }
+    }
     guard.disarm();
     Ok(summary)
 }
@@ -1243,6 +1263,41 @@ mod tests {
     }
 
     #[test]
+    fn verified_zip_excludes_metadata_when_requested() {
+        let dir = TestDir::new("metadata");
+        let folder = dir.path.join("contents");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join(".DS_Store"), b"hidden").unwrap();
+        fs::write(folder.join("example.txt"), b"kept").unwrap();
+        let output = dir.path.join("filtered.zip");
+        let options = CreateOptions {
+            exclude_metadata: true,
+            verify: true,
+            ..Default::default()
+        };
+        create_with_options(
+            &output,
+            Compression::ZipDeflate(6),
+            &[folder],
+            &options,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        let entries = crate::archive::list_entries(&output).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.name.ends_with("example.txt"))
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.name.ends_with(".DS_Store"))
+        );
+    }
+
+    #[test]
     fn creates_zip_and_extracts_it_again() {
         let dir = TestDir::new("zip-roundtrip");
         let source = sample_tree(dir.path());
@@ -1371,6 +1426,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let options = CreateOptions {
             password: Arc::new(zeroize::Zeroizing::new("secret-pass".to_owned())),
+            verify: true,
+            ..Default::default()
         };
         let summary = create_with_options(
             &archive,

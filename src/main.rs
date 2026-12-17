@@ -6,6 +6,9 @@ use std::time::Duration;
 use eframe::egui;
 use egui::{Color32, RichText};
 
+mod settings;
+mod toolbar;
+use settings::mac;
 mod archive;
 use std::sync::{
     Arc,
@@ -42,6 +45,10 @@ fn app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        mac::cp_prepare();
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("CraftPack")
@@ -174,6 +181,7 @@ enum CreateStatus {
 }
 
 struct CreateDialog {
+    require_key: bool,
     secret: zeroize::Zeroizing<String>,
     confirm: zeroize::Zeroizing<String>,
     open: bool,
@@ -193,6 +201,7 @@ impl Default for CreateDialog {
     fn default() -> Self {
         Self {
             open: false,
+            require_key: false,
             format: CreateFormat::default(),
             method: ZipMethod::default(),
             secret: Default::default(),
@@ -221,6 +230,9 @@ impl CreateDialog {
             return Some(
                 "Choose a password of at most 120 UTF-8 bytes without control characters.".into(),
             );
+        }
+        if self.format == CreateFormat::SevenZ && self.require_key && self.secret.is_empty() {
+            return Some("Enter a password for this 7Z archive.".into());
         }
         if self.format == CreateFormat::SevenZ && self.secret != self.confirm {
             return Some("Passwords do not match.".into());
@@ -282,7 +294,15 @@ impl CreateDialog {
         if self.format == CreateFormat::SevenZ {
             ui.horizontal(|ui| {
                 ui.label("Password");
-                password_field(ui, &mut self.secret, "Optional");
+                password_field(
+                    ui,
+                    &mut self.secret,
+                    if self.require_key {
+                        "Required"
+                    } else {
+                        "Optional"
+                    },
+                );
                 password_field(ui, &mut self.confirm, "Confirm password");
             });
         }
@@ -415,6 +435,7 @@ impl ExtractionDialog {
 }
 
 struct CraftPackApp {
+    settings: settings::Settings,
     logo: Option<egui::TextureHandle>,
     closing: bool,
     unlock: UnlockState,
@@ -437,11 +458,19 @@ struct CraftPackApp {
 impl CraftPackApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         Self::setup_theme(&cc.egui_ctx);
+        #[cfg(target_os = "macos")]
+        {
+            let mut app = Self::empty();
+            app.install_menu(&cc.egui_ctx);
+            app
+        }
+        #[cfg(not(target_os = "macos"))]
         Self::empty()
     }
 
     fn empty() -> Self {
         Self {
+            settings: Default::default(),
             logo: None,
             closing: false,
             unlock: Default::default(),
@@ -500,6 +529,7 @@ impl CraftPackApp {
         }
 
         let Some(path) = rfd::FileDialog::new()
+            .set_title("Open an archive to browse or extract")
             .add_filter("Archives", ArchiveFormat::OPEN_EXTENSIONS)
             .pick_file()
         else {
@@ -597,6 +627,10 @@ impl CraftPackApp {
             .unwrap_or("Archive")
             .to_owned();
 
+        if !same_archive {
+            self.extraction = self.settings.extraction(&path);
+            self.test.open = false;
+        }
         self.archive_path = Some(path);
         self.archive_format = format;
         self.entries = entries;
@@ -619,6 +653,9 @@ impl CraftPackApp {
 
         let noun = if count == 1 { "entry" } else { "entries" };
         self.status = format!("Opened {filename} — {count} {noun}");
+        if self.settings.prompt && !same_archive && !self.create.open {
+            self.open_extraction_dialog();
+        }
     }
 
     fn refresh_archive(&mut self) {
@@ -660,6 +697,7 @@ impl CraftPackApp {
             pending.cancel.store(true, Ordering::Relaxed);
         }
         self.unlock.password = Default::default();
+        self.extraction = Default::default();
         self.archive_path = None;
         self.archive_format = None;
         self.entries.clear();
@@ -793,7 +831,7 @@ impl CraftPackApp {
             let password = Arc::new(self.extraction.password.clone());
             if matches!(
                 self.archive_format,
-                Some(ArchiveFormat::Zip | ArchiveFormat::SevenZ)
+                Some(ArchiveFormat::Zip | ArchiveFormat::SevenZ | ArchiveFormat::Rar)
             ) {
                 self.unlock.password = password.clone();
             }
@@ -813,7 +851,7 @@ impl CraftPackApp {
             selection,
             ExtractionLimits {
                 overwrite_existing: self.extraction.overwrite_existing,
-                ..ExtractionLimits::default()
+                ..self.settings.limits.clone()
             },
             password,
         );
@@ -872,6 +910,17 @@ impl CraftPackApp {
                     self.extraction.progress.current_file.clear();
                     self.extraction.progress.extracted_files = summary.files_extracted;
                     self.extraction.progress.bytes_written = summary.bytes_written;
+                    if !summary.cancelled
+                        && summary.files_extracted > 0
+                        && let Some(archive) = &self.archive_path
+                    {
+                        let target = resolved_extraction_destination(
+                            archive,
+                            Path::new(self.extraction.destination.trim()),
+                            self.extraction.extract_into_folder,
+                        );
+                        mac::finished(&target, self.settings.reveal_extract, true);
+                    }
                     self.status = extraction_summary_message(&summary);
                     self.extraction.status = ExtractionStatus::Completed(summary);
                 }
@@ -1042,8 +1091,11 @@ impl CraftPackApp {
             return;
         }
 
-        if !self.create.open && matches!(self.create.status, CreateStatus::Completed(_)) {
-            self.create = CreateDialog::default();
+        if !self.create.open
+            && (matches!(self.create.status, CreateStatus::Completed(_))
+                || self.create.sources.is_empty() && self.create.output.is_empty())
+        {
+            self.create = self.settings.creation();
         }
         self.extraction.open = false;
         self.test.open = false;
@@ -1117,7 +1169,15 @@ impl CraftPackApp {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
 
-        parent
+        let stem = if self.settings.parent && self.create.sources.len() > 1 {
+            parent.file_name().and_then(|n| n.to_str()).unwrap_or(&stem)
+        } else {
+            &stem
+        };
+        self.settings
+            .save_to
+            .as_deref()
+            .unwrap_or(parent)
             .join(format!("{stem}.{}", self.create.format.extension()))
             .display()
             .to_string()
@@ -1203,6 +1263,8 @@ impl CraftPackApp {
             self.create.sources.clone(),
             CreateOptions {
                 password: Arc::new(self.create.secret.clone()),
+                exclude_metadata: self.settings.exclude,
+                verify: self.settings.verify,
             },
         );
 
@@ -1267,6 +1329,7 @@ impl CraftPackApp {
                         .first_volume
                         .clone()
                         .unwrap_or_else(|| PathBuf::from(self.create.output.trim()));
+                    mac::finished(&actual, self.settings.reveal_create, false);
                     self.create.output = actual.display().to_string();
                     self.create.status = CreateStatus::Completed(summary);
                     created_output = Some(actual);
@@ -1344,7 +1407,7 @@ impl CraftPackApp {
                 if ui.button("Create another").clicked() {
                     self.create = CreateDialog {
                         open: true,
-                        ..Default::default()
+                        ..self.settings.creation()
                     };
                 }
                 if ui.button("Done").clicked() {
@@ -1588,7 +1651,7 @@ impl CraftPackApp {
 
         ui.label(
             RichText::new(
-                "Verifies that every compressed file can be read and, for ZIP archives, validates each CRC32 checksum. Nothing is extracted to disk.",
+                "Verifies that every compressed file can be read and, for ZIP and RAR archives, checks available integrity data. Nothing is extracted to disk.",
             )
             .size(12.0)
             .color(Color32::GRAY),
@@ -1739,18 +1802,29 @@ impl CraftPackApp {
 
     fn show_extraction_dialog_contents(&mut self, ui: &mut egui::Ui) {
         ui.set_min_width(540.0);
+        if let Some(name) = self.archive_path.as_ref().and_then(|p| p.file_name()) {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Extracting from {}", name.to_string_lossy())).strong(),
+                )
+                .truncate(),
+            );
+            ui.small("To switch archives, close this dialog and choose Open Archive.");
+            ui.separator();
+        }
         let running = self.extraction.is_running();
 
         ui.add_enabled_ui(!running, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Destination:");
+                ui.label("Save files to");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.extraction.destination)
                         .desired_width(370.0)
                         .hint_text("Choose a destination folder"),
                 );
-                if ui.button("Browse...").clicked() {
-                    let mut dialog = rfd::FileDialog::new();
+                if ui.button("Choose Folder…").clicked() {
+                    let mut dialog =
+                        rfd::FileDialog::new().set_title("Choose where to save extracted files");
                     let current = PathBuf::from(self.extraction.destination.trim());
                     if current.is_dir() {
                         dialog = dialog.set_directory(&current);
@@ -2089,6 +2163,10 @@ impl CraftPackApp {
                     )
                     .changed()
                 {
+                    #[cfg(target_os = "macos")]
+                    unsafe {
+                        mac::cp_hidden(self.show_hidden_system_files);
+                    }
                     ui.close();
                 }
             });
@@ -2122,77 +2200,6 @@ impl CraftPackApp {
                 ui.label(concat!("CraftPack ", env!("CARGO_PKG_VERSION"), " Preview"));
                 ui.label("Rust archive manager");
             });
-        });
-    }
-
-    fn toolbar_button(
-        ui: &mut egui::Ui,
-        icon: &str,
-        label: &str,
-        enabled: bool,
-        hint: Option<&str>,
-    ) -> bool {
-        let response = ui.add_enabled(
-            enabled,
-            egui::Button::new(RichText::new(format!("{icon}  {label}")).size(13.0)),
-        );
-        let response = match (enabled, hint) {
-            (false, Some(hint)) => response.on_disabled_hover_text(hint),
-            (true, Some(hint)) => response.on_hover_text(hint),
-            _ => response,
-        };
-        response.clicked()
-    }
-
-    fn show_toolbar(&mut self, ui: &mut egui::Ui) {
-        let has_archive = self.archive_path.is_some();
-        ui.horizontal(|ui| {
-            if Self::toolbar_button(
-                ui,
-                "⊕",
-                "Compress",
-                true,
-                Some("Create a ZIP, 7Z or TAR archive from files and folders."),
-            ) {
-                self.open_create_dialog();
-            }
-            if Self::toolbar_button(
-                ui,
-                "↓",
-                "Extract",
-                has_archive,
-                Some("Extract the archive or the selected entries."),
-            ) {
-                self.open_extraction_dialog();
-            }
-            if Self::toolbar_button(
-                ui,
-                "✓",
-                "Test",
-                has_archive,
-                Some("Verify the archive without extracting it."),
-            ) {
-                self.open_test_dialog();
-            }
-            if Self::toolbar_button(ui, "ⓘ", "Info", has_archive, None) {
-                self.show_archive_info();
-            }
-            ui.separator();
-            if ui
-                .add(egui::Button::new(RichText::new("Open").size(13.0)))
-                .clicked()
-            {
-                self.open_archive();
-            }
-            if self.pending_load.is_some() {
-                ui.spinner();
-                if ui.button("Cancel opening").clicked()
-                    && let Some(p) = self.pending_load.take()
-                {
-                    p.cancel.store(true, Ordering::Relaxed);
-                    self.status = "Opening cancelled.".into();
-                }
-            }
         });
     }
 
@@ -2386,7 +2393,14 @@ impl CraftPackApp {
                     let entry = &level_entries[entry_index];
                     let selected = self.selected_names.contains(entry.name.as_str());
                     let (rect, response) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), ROW_HEIGHT),
+                        egui::vec2(
+                            ui.available_width(),
+                            match self.settings.compact {
+                                1 => ROW_HEIGHT - 4.,
+                                2 => ROW_HEIGHT + 6.,
+                                _ => ROW_HEIGHT,
+                            },
+                        ),
                         egui::Sense::click(),
                     );
 
@@ -2418,28 +2432,28 @@ impl CraftPackApp {
                     column_label(
                         &mut row_ui,
                         widths[0],
-                        ROW_HEIGHT,
+                        rect.height(),
                         RichText::new(display_name).color(name_color),
                         egui::Align::Min,
                     );
                     column_label(
                         &mut row_ui,
                         widths[1],
-                        ROW_HEIGHT,
+                        rect.height(),
                         RichText::new(format_bytes(entry.size)).color(METADATA_TEXT_COLOR),
                         egui::Align::Max,
                     );
                     column_label(
                         &mut row_ui,
                         widths[2],
-                        ROW_HEIGHT,
+                        rect.height(),
                         RichText::new(kind).color(METADATA_TEXT_COLOR),
                         egui::Align::Min,
                     );
                     column_label(
                         &mut row_ui,
                         widths[3],
-                        ROW_HEIGHT,
+                        rect.height(),
                         RichText::new(format_bytes(entry.compressed_size))
                             .color(METADATA_TEXT_COLOR),
                         egui::Align::Max,
@@ -2463,7 +2477,7 @@ impl CraftPackApp {
 
                     let can_decrypt = matches!(
                         self.archive_format,
-                        Some(ArchiveFormat::Zip | ArchiveFormat::SevenZ)
+                        Some(ArchiveFormat::Zip | ArchiveFormat::SevenZ | ArchiveFormat::Rar)
                     );
                     let decrypt_label = if entry.encrypted {
                         "Decrypt..."
@@ -3065,6 +3079,8 @@ impl eframe::App for CraftPackApp {
             || self.extraction.is_running()
             || self.test.is_running()
             || self.pending_load.is_some();
+        #[cfg(target_os = "macos")]
+        self.handle_menu(ui.ctx(), busy);
         if busy && ui.input(|i| i.viewport().close_requested()) {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3101,6 +3117,13 @@ impl eframe::App for CraftPackApp {
                 .collect()
         });
         if !dropped_paths.is_empty() {
+            if !busy
+                && self.unlock.unlock.is_none()
+                && !self.create.open
+                && self.settings.compress_drop(&dropped_paths)
+            {
+                self.open_create_dialog();
+            }
             if self.create.open && !self.create.is_running() {
                 for path in dropped_paths {
                     if !self.create.sources.contains(&path) {
@@ -3124,8 +3147,10 @@ impl eframe::App for CraftPackApp {
             }
             self.show_menu_bar(ui);
             ui.separator();
-            self.show_toolbar(ui);
-            ui.separator();
+            if !self.settings.hide_toolbar || self.pending_load.is_some() {
+                self.show_toolbar(ui);
+                ui.separator();
+            }
             if self.archive_path.is_some() {
                 self.show_address_bar(ui);
                 ui.separator();

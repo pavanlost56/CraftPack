@@ -35,8 +35,8 @@ import {
   ArrowUp,
 } from "lucide-react";
 
-import { distribution, version } from "../config/site";
-import { detectOS, systems, labels } from "@/config/distribution";
+import { distribution, platform, version } from "../config/site";
+import { systems, labels } from "@/config/distribution";
 import { Brand } from "../components/Header";
 
 import { Kbd } from "@/components/ui/kbd";
@@ -75,7 +75,7 @@ const platforms = [
 function Install() {
   const [notice, setNotice] = useState(0);
   const [os, setOs] = useState(() =>
-    systems.indexOf(detectOS(navigator.userAgent) ?? "Windows"),
+    systems.indexOf(platform ?? distribution.assets[0]?.os ?? "Windows"),
   );
   const { release, packages, assets } = distribution;
   const hasDistribution = !!release || packages.length > 0;
@@ -104,8 +104,9 @@ function Install() {
           <p>
             {!hasDistribution &&
               "No verified downloads or packages are available yet. "}
-            To build from source, use stable Rust with edition 2024 support. Run
-            the commands from the folder containing Cargo.toml and Cargo.lock.
+            {assets.some((a) => a.os === "macOS" && a.arch === "arm64")
+              ? "The Mac preview requires Apple Silicon and macOS 12 or later. Open the DMG and drag CraftPack to Applications. This preview is ad hoc signed and has not been notarized. Gatekeeper may block it."
+              : "Choose your platform for installation instructions."}
           </p>
           {release && (
             <a className="inlineLink" href={release.notes}>
@@ -149,7 +150,12 @@ function Install() {
                 {hasDistribution && (
                   <h3 className="sourceTitle">Build from source</h3>
                 )}
-                <p>{text}</p>
+                <p>{text} Use stable Rust with edition 2024 support in the folder containing Cargo.toml and Cargo.lock.</p>
+                {distribution.links.Repository && (
+                  <a className="inlineLink" href={distribution.links.Repository + "#build-and-test"}>
+                    Build instructions on GitHub <ArrowUpRight />
+                  </a>
+                )}
                 <div className="command">
                   <div className="flex items-center justify-between">
                     <span className="shell">
@@ -405,9 +411,27 @@ function Reader({
     </DialogContent>
   );
 }
+const topicHashes = docs.map(([title]) =>
+  "#docs/" + title.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+);
 function QuickGuide() {
-  const [reader, setReader] = useState(false);
-  const [topic, setTopic] = useState(0);
+  const [topic, setTopic] = useState(() => topicHashes.indexOf(location.hash));
+  const reader = topic >= 0;
+  function openTopic(index: number) {
+    history[reader ? "replaceState" : "pushState"](null, "", topicHashes[index]);
+    setTopic(index);
+  }
+  function toggleReader(open: boolean) {
+    if (open) return openTopic(0);
+    history.replaceState(null, "", "#docs");
+    setTopic(-1);
+    document.getElementById("docs")?.scrollIntoView();
+  }
+  useEffect(() => {
+    const sync = () => setTopic(topicHashes.indexOf(location.hash));
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
   const [article, setArticle] = useState("");
   const [search, setSearch] = useState(false);
   useEffect(() => {
@@ -426,8 +450,7 @@ function QuickGuide() {
   }, [reader]);
   function select(key: string) {
     if (reader || !essentials.includes(+key)) {
-      setTopic(+key);
-      setReader(true);
+      openTopic(+key);
       setSearch(false);
       return;
     }
@@ -454,7 +477,7 @@ function QuickGuide() {
           <SearchIcon />
           Search documentation<Kbd>Ctrl K</Kbd>
         </Button>
-        <Dialog open={reader} onOpenChange={setReader}>
+        <Dialog open={reader} onOpenChange={toggleReader}>
           <DialogTrigger asChild>
             <Button variant="link" className="inlineLink px-0">
               Read full documentation <ArrowUpRight />
@@ -463,11 +486,21 @@ function QuickGuide() {
           {reader && (
             <Reader
               topic={topic}
-              choose={setTopic}
+              choose={openTopic}
               find={() => setSearch(true)}
             />
           )}
         </Dialog>
+        {distribution.links.Repository && (
+          <>
+            <a className="inlineLink" href={distribution.links.Repository + "#get-started"}>
+              User guide on GitHub <ArrowUpRight />
+            </a>
+            <a className="inlineLink" href={distribution.links.Repository + "/blob/main/docs/compression.md"}>
+              Compression settings <ArrowUpRight />
+            </a>
+          </>
+        )}
         {search && (
           <Suspense fallback={<span role="status">Loading search…</span>}>
             <Search

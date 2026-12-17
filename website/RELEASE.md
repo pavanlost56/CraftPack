@@ -1,6 +1,6 @@
 # Maintaining CraftPack distribution metadata
 
-The shipped manifest is empty. The source version in src/config/site.ts comes from Cargo.toml and is displayed as a source version. The bundled MIT license remains available without an external link.
+The manifest includes the Apple Silicon preview. The source version in src/config/site.ts comes from Cargo.toml and is displayed as a source version. The bundled MIT license remains available without an external link.
 
 ## Source of truth
 
@@ -22,7 +22,7 @@ Each entry in links is a separate object with url and verifiedOn. Confirm the pu
 
 Supported manager names are crates.io, Winget, Scoop, Chocolatey, Homebrew, AUR, Flathub, Snap and Nixpkgs. For every published combination, check the listing's publisher, version and source. Verify the installation command on that platform, then record manager, os, arch, version, listing, command and verifiedOn in packages. Use the exact reviewed single-line command. The validator accepts a limited set of simple command characters. Shell pipelines, command substitutions and chained commands are excluded. The crates.io listing must match its verified project link.
 
-Use Windows, macOS or Linux for os and x64 or arm64 for arch. Add independent records only for supported combinations. The UI suggests a desktop OS from the browser user agent. Unknown and mobile agents start on Windows. Visitors can change platforms manually. Architectures are selected from verified options in manifest order. The site makes no inference about CPU architecture.
+Use Windows, macOS or Linux for os and x64 or arm64 for arch. Add independent records only for supported combinations. The UI suggests a desktop OS from the browser user agent. Unknown and mobile agents start on the first available download platform, falling back to Windows. Visitors can change platforms manually. Architectures are selected from verified options in manifest order. The site makes no inference about CPU architecture.
 
 ## Local verification
 

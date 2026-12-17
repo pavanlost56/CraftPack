@@ -2,7 +2,7 @@ import { Button } from "@/components/ui/button";
 
 import { ArrowDownToLine, BookOpen, ArrowDown } from "lucide-react";
 import { Zipper } from "@/components/Zipper";
-import { version } from "../config/site";
+import { distribution, macInstaller, version } from "../config/site";
 
 export function Hero() {
   return (
@@ -25,9 +25,9 @@ export function Hero() {
           </p>
           <div className="actions flex flex-wrap gap-3">
             <Button asChild>
-              <a className="btn primary" href="#install">
+              <a className="btn primary" href={macInstaller?.url ?? "#install"}>
                 <ArrowDownToLine />
-                Get CraftPack
+                {macInstaller ? "Download for Mac" : "Get CraftPack"}
               </a>
             </Button>
             <Button variant="outline" asChild>
@@ -35,6 +35,16 @@ export function Hero() {
                 <BookOpen /> Documentation
               </a>
             </Button>
+          </div>
+          <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm max-[740px]:justify-center max-[740px]:text-xs">
+            {macInstaller && (
+              <a className="hover:underline" href="#install">
+                Apple Silicon only · macOS 12+ · Install guide
+              </a>
+            )}
+            {distribution.links.Repository && (
+              <a className="underline" href={distribution.links.Repository}>GitHub ↗</a>
+            )}
           </div>
         </div>
         <Zipper />

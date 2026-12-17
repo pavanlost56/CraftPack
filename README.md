@@ -6,7 +6,7 @@
 
 CraftPack is an open-source desktop archive manager built with Rust and `egui`. Create, browse, test, decrypt, and extract ZIP, 7Z, and TAR archives.
 
-[Compression settings](docs/compression.md) · [Build and test](#build-and-test) · [Website](website/README.md) · [Logo assets](assets/README.md) · [License](LICENSE)
+[Compression settings](docs/compression.md) · [Build and test](#build-and-test) · [Website](https://craftpack.pages.dev/) · [Documentation](https://craftpack.pages.dev/#docs/getting-started) · [Website source](website/README.md) · [Logo assets](assets/README.md) · [License](LICENSE)
 
 ## Install on macOS
 

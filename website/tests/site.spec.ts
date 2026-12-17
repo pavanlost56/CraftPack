@@ -40,6 +40,11 @@ for (const [width, height] of [
     if (width <= 950) {
       const menu = page.getByLabel("Menu", { exact: true });
       await menu.click();
+      const sheet = page.getByRole("dialog", { name: "CraftPack" });
+      await expect(sheet).toBeVisible();
+      await sheet.evaluate((el) =>
+        Promise.all(el.getAnimations().map((animation) => animation.finished)).then(() => undefined),
+      );
       await page.keyboard.press("Escape");
       await expect(menu).toBeFocused();
       await menu.click();
@@ -65,12 +70,12 @@ for (const [width, height] of [
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect(page.locator(".frame button")).toBeFocused();
-    await page.locator(".bar .smallButton").click();
+    await page.getByRole("link", { name: "Installation", exact: true }).click();
     await expect(page.locator("#install .platforms")).toBeInViewport();
     for (const platform of ["macOS", "Linux", "Windows"]) {
       await page.getByRole("tab", { name: platform }).click();
       await page.getByRole("button", { name: "Copy commands" }).click();
-      await expect(page.locator("#install").getByRole("status")).toHaveText(
+      await expect(page.locator("#install small[role=status]")).toHaveText(
         "Copied",
       );
       expect(
@@ -78,7 +83,7 @@ for (const [width, height] of [
           "\r",
           "",
         ),
-      ).toBe(await page.locator("#install code").textContent());
+      ).toBe(await page.locator("#install .buildInfo code").textContent());
     }
     for (const trigger of await page
       .locator("[data-slot=accordion-trigger]")

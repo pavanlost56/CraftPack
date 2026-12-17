@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { Sun, Moon, Menu, ArrowDownToLine } from "lucide-react";
-import { navigation } from "@/config/site";
+import { macInstaller, navigation } from "@/config/site";
 import { Button } from "@/components/ui/button";
 import {
   NavigationMenu,
@@ -132,9 +132,9 @@ export function Header() {
       <div className="flex items-center gap-3">
         <Theme />
         <Button asChild className="smallButton">
-          <a href="#install">
+          <a href={macInstaller?.url ?? "#install"}>
             <ArrowDownToLine />
-            Get CraftPack
+            {macInstaller ? "Mac (M-series)" : "Get CraftPack"}
           </a>
         </Button>
         <Sheet>

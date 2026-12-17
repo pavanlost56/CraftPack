@@ -31,7 +31,7 @@ for (const width of [390, 1440]) {
         .locator("article")
         .evaluate((el) => el.scrollWidth - el.clientWidth),
     ).toBe(0);
-    await page.keyboard.press("Control+k");
+    await page.keyboard.press("ControlOrMeta+k");
     const search = page.locator(".searchPanel input");
     await search.fill("Integrity testing");
     await search.press("Enter");
@@ -66,4 +66,29 @@ test("Vertical journey and shared lid movement", async ({ page }) => {
   expect(
     (await flow.locator(".sample").first().boundingBox())!.y,
   ).toBeGreaterThan(initial!.y + 140);
+});
+
+test("Documentation topics survive sharing and reload", async ({ page }) => {
+  await page.goto("/#docs/getting-started");
+  const reader = page.locator(".reader");
+  await expect(reader.locator("article h2")).toHaveText("Getting started");
+  await reader.getByRole("button", { name: "Next topic" }).click();
+  await expect(page).toHaveURL(/#docs\/installation-from-source$/);
+  await page.reload();
+  await expect(reader.locator("article h2")).toHaveText("Installation from source");
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveURL(/#docs$/);
+  await expect(page.getByText("User guide on GitHub")).toBeInViewport();
+});
+
+test.describe("Mac release", () => {
+  test.use({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" });
+  test("header and hero link to the same GitHub DMG as installation", async ({ page }) => {
+    await page.goto("/");
+    const download = page.locator("#install a[href$='.dmg']");
+    await expect(download).toHaveAttribute("href", /^https:\/\/github.com\/pavanlost56\/CraftPack\/releases\/download\/v[\d.]+\/CraftPack-v[\d.]+-arm64\.dmg$/);
+    for (const selector of [".bar .smallButton", ".actions .primary"]) {
+      await expect(page.locator(selector)).toHaveAttribute("href", (await download.getAttribute("href"))!);
+    }
+  });
 });

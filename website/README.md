@@ -45,7 +45,7 @@ Public distribution is controlled by src/config/manifest.ts. See [Release mainte
 
 Upload only the contents of dist/ to a static HTTPS host. Serve index.html at the root. Cache hashed files under assets/ long term, and revalidate the HTML and unversioned images. Verify the deployed preview image, metadata and links. Clipboard copying requires HTTPS or localhost.
 
-No binary download, public release, or repository statistics are assumed. The installation section shows the documented local build commands. Linux is identified as an Ubuntu CI target. Verify the app on each platform before advertising binary availability.
+The [live site](https://craftpack.pages.dev/) links to the Apple Silicon DMG on GitHub. The installation section shows the documented local build commands. Linux is identified as an Ubuntu CI target. Verify the app on each platform before advertising binary availability.
 
 
 
